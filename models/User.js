@@ -13,6 +13,8 @@ const UserSchema = new mongoose.Schema({
   permissions:   { type: [String], default: [] },
   isFirstLogin:  { type: Boolean, default: true },
   isApproved:    { type: Boolean, default: false }, // ← ties into your pending signups flow
+  // false = deactivated: kept for history but cannot be assigned new tasks.
+  isActive:      { type: Boolean, default: true },
 
   // ── per-user settings ──────────────────────────────────────────────
   // Mirrors the fields owned by useSettingsPage on the frontend.
