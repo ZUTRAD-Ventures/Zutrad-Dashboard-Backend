@@ -10,11 +10,15 @@ const HOUR_MS = 60 * 60 * 1000;
 // disappears on time even if this job is late or the server was down.
 export const archiveOldSchedules = async () => {
   const cutoff = new Date(Date.now() - COMPLETED_RETENTION_DAYS * DAY_MS);
-  const result = await Schedule.updateMany(
+  const done = await Schedule.updateMany(
     { status: "completed", archivedAt: null, completedAt: { $lte: cutoff } },
     { $set: { archivedAt: new Date() } }
   );
-  return result.modifiedCount;
+  const cancelled = await Schedule.updateMany(
+    { status: "cancelled", archivedAt: null, cancelledAt: { $lte: cutoff } },
+    { $set: { archivedAt: new Date() } }
+  );
+  return done.modifiedCount + cancelled.modifiedCount;
 };
 
 // Runs once at startup, then every hour. No extra package needed.
