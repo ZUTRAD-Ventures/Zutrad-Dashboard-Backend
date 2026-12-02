@@ -7,7 +7,7 @@ Zutrad Backend is the Node.js/Express API for managing clients, maintenance logs
 - Authentication and role-based access control
 - Client and machine management
 - Maintenance logging and completion tracking
-- Report submission, approval, rejection, and deletion
+- Report submission (optional Line/Invoice/PO/Waybill numbers, up to 10 verified attachments), Super Admin approval and rejection (mandatory reason, submitter notified), withdrawal, history with status filters and scoped search, details and audited attachment downloads, 90-day archiving, and two-person permanent deletion with retention and legal-hold checks
 - Store management, including bulk import from Excel / CSV
 - Supply management with file attachments, store stock deduction, and stock taken from another client (the "owed" ledger)
 - Schedules: tasks assigned by administrators, completed rows archived after 21 days
@@ -37,7 +37,19 @@ Create a .env file in the project root with values such as:
 PORT=5000
 MONGO_URI=mongodb://localhost:27017/zutrad
 JWT_SECRET=your_secret_key
+
+# Malware scanning of report attachments (ClamAV daemon, clamd).
+# Without CLAMAV_HOST, submissions that include attachments are refused.
+CLAMAV_HOST=127.0.0.1
+CLAMAV_PORT=3310
+
+# Optional: report retention after a report reaches a terminal status
+# (defaults shown; confirm against the approved NFSR-GEN-014 schedule).
+REPORT_RETENTION_OPERATIONAL_DAYS=730
+REPORT_RETENTION_TAX_DAYS=2190
 ```
+
+clamd must allow files up to the 100 MB attachment limit: set `StreamMaxLength 100M` in `clamd.conf` (the default is 25M).
 
 ## Installation
 
@@ -67,7 +79,7 @@ middleware/     Auth middleware and access control
 models/         Mongoose schemas
 routes/         API route handlers
 utils/          Shared helpers
-jobs/           Background jobs (schedule archiver)
+jobs/           Background jobs (schedule and report archivers)
 seed.js         Seed data for development
 server.js       Application entry point
 ```
@@ -88,3 +100,58 @@ server.js       Application entry point
 - File uploads are stored under the uploads directory.
 - Some routes require authentication and/or admin/superadmin privileges.
 - The API uses JSON responses and supports multipart uploads for file-based features.
+
+## Reports module rules
+
+- Opening the module needs the `reports` page permission; submitting needs the separate `reportSubmit` permission. Both are re-read from the database on every request. Super Admins hold every page permission implicitly.
+- Administrators and Super Admins see all reports; everyone else sees only their own.
+- Attachments: up to 10 files, 100 MB each, 250 MB total; PDF, PNG, JPEG, DOCX, XLSX. File content is verified (not just the extension) and scanned by ClamAV; only files that scan clean are listed or downloadable.
+- Statuses: Pending, Approved, Rejected, Withdrawn (terminal except Pending). `archived` is a separate read-only flag. Correcting a Pending report bumps `version` and invalidates earlier review entries.
+- Approval: Super Admin only, never the submitter, Pending only, body must include `{ "confirmed": true }`; recorded atomically once.
+
+### Upgrading an existing database
+
+```bash
+npm run migrate:reports
+```
+
+Grants `reportSubmit` to everyone who already has `reports`, backfills report fields, and (if `CLAMAV_HOST` is set) scans attachments saved before scanning existed. Unscanned legacy attachments stay hidden.
+
+## Tests
+
+```bash
+npm test
+```
+
+
+## Report API (FSR-REP-006 to 010)
+
+| Route | Who | Purpose |
+| --- | --- | --- |
+| `GET /reports?status=&q=` | Report access | History. `status`: all, pending, approved, rejected, withdrawn, archived. Staff see only their own reports; Admins and Super Admins see all. `all` and the status filters exclude archived reports. `q` searches within the same scope. |
+| `GET /reports/summary?q=` | Report access | Status totals over the same scope (archived counted only under `archived`). |
+| `GET /reports/:id` | Report access | Details; out-of-scope ids return 404. |
+| `GET /reports/:id/files/:storedName` | Report access | Download a clean attachment from an in-scope report; each download is audit-logged. |
+| `PATCH /reports/:id/reject` | Super Admin, not the submitter | Reject a Pending report; body `{ reason }` is mandatory; the submitter gets a notification after commit. |
+| `PATCH /reports/:id/archive` | Super Admin | Archive a terminal report (also automatic 90 days after it became terminal). |
+| `PATCH /reports/:id/legal-hold` | Super Admin | `{ active, reason }`. |
+| `PATCH /reports/:id/retention-class` | Super Admin | `operational` or `tax_accounting`. |
+| `POST /reports/:id/deletion-request` | Super Admin | `{ reason }`; archived, past retention, no hold. |
+| `POST /reports/:id/deletion-approve` | A different Super Admin | Deletes the report and its files; `AuditLog` entries remain. |
+| `POST /reports/:id/deletion-cancel` | Super Admin | Cancels a pending request. |
+
+`DELETE /reports/:id` no longer exists: normal use archives, never deletes.
+After deploying, run `npm run migrate:reports` once to backfill `closedAt` and the retention class on existing reports.
+
+### Additions (FSR-REP-011 to 014)
+
+| Route | Who | Purpose |
+| --- | --- | --- |
+| `GET /reports/export?status=&q=` | Admin / Super Admin, or staff with the `reportExport` permission | CSV of the current list (same filters and scope). Each export is audit-logged. Only a Super Admin can grant `reportExport`. |
+| `PATCH /reports/:id` | Submitter | Correct a Pending report. Replaced values are kept in `revisions`, the version increases, and the correction is audited. |
+| `PATCH /reports/:id/withdraw` | Submitter | Withdraw a Pending report (optional `reason`). Terminal status, audited, reviewers notified. |
+| `POST /reports/:id/resubmit` | Submitter of a Rejected report | Creates a new report linked by `resubmissionOf`; the original is untouched; one resubmission per rejection. |
+
+- Approve and reject must send the `version` the reviewer read; a stale version is refused.
+- Duplicate Invoice / PO / Waybill numbers for the same client return `409` with `code: "DUPLICATE_REFERENCE"`. Repeat the request with `confirmDuplicates: true` to save anyway.
+- Stored notifications (shared inbox, `GET /schedules/notifications`): `report_submitted` to each eligible Super Admin except the submitter, `report_approved` / `report_rejected` to the submitter, `report_withdrawn` to reviewers. They are written only after the change is saved.
