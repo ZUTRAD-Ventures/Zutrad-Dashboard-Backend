@@ -11,8 +11,12 @@ import supplyRoutes from "./routes/supply.js";
 import calendarRoutes from "./routes/calendar.js";
 import scheduleRoutes from "./routes/schedule.js";
 import { startScheduleArchiver } from "./jobs/archiveSchedules.js";
+import { startReportArchiver } from "./jobs/archiveReports.js";
 dotenv.config();
-connectDB().then(startScheduleArchiver);
+connectDB().then(() => {
+  startScheduleArchiver();
+  startReportArchiver();
+});
 const app = express();
 app.use(cors());
 // 1mb so a 500-row store import fits in one request
@@ -27,4 +31,4 @@ app.use("/calendar", calendarRoutes);
 app.use("/schedules", scheduleRoutes);
 app.listen(process.env.PORT || 5000, () =>
   console.log(`Server running on port ${process.env.PORT || 5000}`)
-);
+);
