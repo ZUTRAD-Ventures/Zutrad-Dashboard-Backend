@@ -64,7 +64,7 @@ const resolveClientDocument = async (input) => {
 };
 
 // GET /clients -list all clients
-router.get("/", async (req, res) => {
+router.get("/", verifyToken, async (req, res) => {
   try {
     const clients = await Client.find().sort({ createdAt: -1 });
     res.json(clients);
@@ -74,7 +74,7 @@ router.get("/", async (req, res) => {
 });
 
 // GET /clients/:id -fetch one client by id, numeric index or company name
-router.get("/:id", async (req, res) => {
+router.get("/:id", verifyToken, async (req, res) => {
   try {
     const client = await resolveClientDocument(req.params.id);
     if (!client) return res.status(404).json({ message: "Client not found" });
@@ -85,7 +85,7 @@ router.get("/:id", async (req, res) => {
 });
 
 // POST /clients -create a client
-router.post("/", async (req, res) => {
+router.post("/", verifyToken, async (req, res) => {
   try {
     const client = await Client.create(req.body);
     res.status(201).json(client);
@@ -95,7 +95,7 @@ router.post("/", async (req, res) => {
 });
 
 // PUT /clients/:id -update a client's top-level fields
-router.put("/:id", async (req, res) => {
+router.put("/:id", verifyToken, async (req, res) => {
   try {
     const existingClient = await resolveClientDocument(req.params.id);
     if (!existingClient) return res.status(404).json({ message: "Client not found" });
@@ -361,7 +361,7 @@ router.post("/bulk", verifyToken, requireAdmin, async (req, res) => {
 });
 
 // POST /clients/:id/machines -add a machine to a client
-router.post("/:id/machines", async (req, res) => {
+router.post("/:id/machines", verifyToken, async (req, res) => {
   try {
     const client = await resolveClientDocument(req.params.id);
     if (!client) return res.status(404).json({ message: "Client not found" });

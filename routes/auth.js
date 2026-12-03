@@ -2,7 +2,9 @@ import express from "express";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import User from "../models/User.js";
-import { verifyToken, requireAdmin, requireSuperAdmin } from "../middleware/auth.js";
+import mongoose from "mongoose";
+import { notifyAdminsOfDeactivation } from "../utils/scheduleEvents.js";
+import { verifyToken, requireAdmin, requireSuperAdmin, ACCOUNT_DEACTIVATED, DEACTIVATED_MESSAGE } from "../middleware/auth.js";
 
 const router = express.Router();
 
@@ -167,6 +169,11 @@ router.post("/login", async (req, res) => {
     const match = await bcrypt.compare(password, user.passwordHash);
     if (!match)
       return res.status(401).json({ message: "Invalid email or password." });
+
+    // Deactivated accounts cannot sign in. Checked after the password so the
+    // status is only revealed to someone who knows it.
+    if (user.isActive === false)
+      return res.status(403).json({ message: DEACTIVATED_MESSAGE, code: ACCOUNT_DEACTIVATED });
 
     // Flip isFirstLogin on first successful login so profile shows "Active"
     if (user.isFirstLogin) {
@@ -387,13 +394,20 @@ router.patch("/users/:id/permissions", verifyToken, requireAdmin, async (req, re
   }
 
   try {
-    const target = await User.findById(req.params.id).select("role");
+    const target = await User.findById(req.params.id).select("role permissions");
     if (!target) return res.status(404).json({ message: "User not found." });
 
     if (target.role === "superadmin") {
       return res.status(403).json({
         message: "Super administrators have full access by default and cannot have page permissions changed.",
       });
+    }
+
+    // FSR-SCH-024 / 025: Schedule import and export permissions ("schedule:...")
+    // are special grants that only a Super Admin may add or remove.
+    const scheduleGrants = (list) => (list || []).filter((p) => p.startsWith("schedule:")).sort().join("|");
+    if (scheduleGrants(target.permissions) !== scheduleGrants(permissions) && req.userRole !== "superadmin") {
+      return res.status(403).json({ message: "Only a Super Admin can grant or remove Schedule import and export permission." });
     }
 
     const user = await User.findByIdAndUpdate(
@@ -473,6 +487,31 @@ router.patch("/users/:id/role", verifyToken, requireSuperAdmin, async (req, res)
 // anyone -including administrators -but never themselves through
 // this route (use account settings / a dedicated flow for that, since
 // self-deleting your only superadmin account would be unrecoverable).
+// PATCH /auth/users/:id/active  { isActive: boolean }
+// Deactivate (or reactivate) a person. Their records are kept. On deactivation,
+// Admins are notified if the person still has Pending schedule tasks (FSR-SCH-028).
+router.patch("/users/:id/active", verifyToken, requireSuperAdmin, async (req, res) => {
+  try {
+    const { isActive } = req.body ?? {};
+    if (typeof isActive !== "boolean") return res.status(400).json({ message: "isActive must be true or false." });
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(400).json({ message: "Invalid user id." });
+    if (String(req.params.id) === String(req.userId) && !isActive) {
+      return res.status(400).json({ message: "You cannot deactivate your own account." });
+    }
+    const user = await User.findById(req.params.id);
+    if (!user) return res.status(404).json({ message: "User not found." });
+    if ((user.isActive !== false) === isActive) return res.json({ user: user.toSafeObject(), pendingTasks: 0 });
+
+    user.isActive = isActive;
+    await user.save();
+    const pendingTasks = isActive ? 0 : await notifyAdminsOfDeactivation(user, new Date());
+    res.json({ user: user.toSafeObject(), pendingTasks });
+  } catch (err) {
+    console.error("[auth PATCH /users/:id/active]", err);
+    res.status(500).json({ message: "Server error." });
+  }
+});
+
 router.delete("/users/:id", verifyToken, requireSuperAdmin, async (req, res) => {
   try {
     if (req.params.id === req.userId) {

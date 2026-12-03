@@ -17,6 +17,14 @@ const ScheduleCorrectionSchema = new mongoose.Schema(
     before: { type: mongoose.Schema.Types.Mixed, required: true },
     after: { type: mongoose.Schema.Types.Mixed, required: true },
 
+    // FSR-SCH-035: the task version (its updatedAt, in ms) the proposer had open.
+    // Approval only goes ahead if the task is still at this version.
+    baseVersion: { type: Number, required: true },
+    // FSR-SCH-005 / 031: the proposer explicitly confirmed these warnings.
+    confirmedDuplicate: { type: Boolean, default: false },
+    confirmedNonWorkingDay: { type: Boolean, default: false },
+    historyId: { type: mongoose.Schema.Types.ObjectId, ref: "ScheduleHistory", default: null },
+
     status: { type: String, enum: ["proposed", "approved", "rejected", "stale"], default: "proposed" },
     reviewedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
     reviewedAt: { type: Date, default: null },

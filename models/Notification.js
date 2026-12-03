@@ -16,10 +16,18 @@ const NotificationSchema = new mongoose.Schema(
     // Front-end path to the task. Opening it still goes through the normal
     // task access check, so it only works for people allowed to see the task.
     link: { type: String, default: "" },
+    // FSR-SCH-029: read state lives on the server so it survives a new browser
+    // or device. null = unread.
+    readAt: { type: Date, default: null },
+    // true = the text carries no task details, so it may still be shown after
+    // the person has lost access to the task (e.g. "a task was reassigned").
+    public: { type: Boolean, default: false },
   },
   { timestamps: true }
 );
 
 NotificationSchema.index({ recipient: 1, event: 1, dedupeKey: 1 }, { unique: true });
+NotificationSchema.index({ recipient: 1, createdAt: -1 });
+NotificationSchema.index({ recipient: 1, readAt: 1 });
 
 export default mongoose.model("Notification", NotificationSchema);
