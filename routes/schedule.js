@@ -1,16 +1,25 @@
 import express from "express";
 import mongoose from "mongoose";
-import Schedule, { TITLE_MIN, TITLE_MAX, TEXT_MAX, REASON_MIN } from "../models/Schedule.js";
+import Schedule, { TITLE_MIN, TITLE_MAX, TEXT_MAX, REASON_MIN, TERMINAL_STATUSES } from "../models/Schedule.js";
 import ScheduleCorrection from "../models/ScheduleCorrection.js";
+import ScheduleHistory from "../models/ScheduleHistory.js";
+import ScheduleCancellation from "../models/ScheduleCancellation.js";
 import Notification from "../models/Notification.js";
 import User from "../models/User.js";
 import { verifyToken } from "../middleware/auth.js";
 import { isObjectIdString } from "../utils/normalize.js";
-import { COMPLETED_RETENTION_DAYS } from "../jobs/archiveSchedules.js";
+import { archiveOldSchedules } from "../jobs/archiveSchedules.js";
+import ScheduleSettings, { ARCHIVE_DAYS_MIN, ARCHIVE_DAYS_MAX } from "../models/ScheduleSettings.js";
+import { getArchiveDays, archiveCutoff, activeFilter, archivedFilter } from "../utils/scheduleSettings.js";
+import { notify, nameOf, ELIGIBLE } from "../utils/notify.js";
 import { businessTodayKey, parseDateKey, endOfBusinessDay, BUSINESS_TIMEZONE } from "../utils/businessTime.js";
+import { getCalendar, dayStatus, validateCalendarInput, saveCalendar } from "../utils/businessCalendar.js";
+import ScheduleExportLog from "../models/ScheduleExportLog.js";
+import { effectiveDeadlineHistory, computeTimeliness, timelinessOf } from "../utils/scheduleRules.js";
+import { buildHistory } from "../utils/scheduleHistory.js";
 
 const router = express.Router();
-const DAY_MS = 24 * 60 * 60 * 1000;
+const PAGE_SIZES = [10, 25, 50, 100];
 const noonUtc = (key) => new Date(`${key}T12:00:00.000Z`);
 
 // ── who is calling ───────────────────────────────────────────────────────────
@@ -19,11 +28,15 @@ const noonUtc = (key) => new Date(`${key}T12:00:00.000Z`);
 // whatever their old token says. Role checks use this fresh role.
 const loadActor = async (req, res, next) => {
   try {
-    const user = await User.findById(req.userId).select("role isApproved isActive email firstName surname");
+    const user = await User.findById(req.userId).select("role isApproved isActive email firstName surname permissions scheduleScope");
     if (!user || !user.isApproved || user.isActive === false) {
       return res.status(403).json({ message: "Access denied." });
     }
-    req.actor = { id: String(user._id), role: user.role, email: user.email };
+    req.actor = {
+      id: String(user._id), role: user.role, email: user.email,
+      permissions: Array.isArray(user.permissions) ? user.permissions : [],
+      scope: (user.scheduleScope ?? []).map(String),
+    };
     next();
   } catch (err) {
     console.error("[schedules loadActor]", err);
@@ -37,20 +50,38 @@ const adminOnly = (req, res, next) =>
 const superAdminOnly = (req, res, next) =>
   req.actor.role === "superadmin" ? next() : res.status(403).json({ message: "Super admin access required." });
 
+// FSR-SCH-024 / 025: explicit, separately granted permissions. A Super Admin has
+// both by default; everyone else (Admins and staff included) needs the grant.
+// Read fresh from the database on every request, never from the old token.
+export const PERM_IMPORT = "schedule:import";
+export const PERM_EXPORT = "schedule:export";
+const canImport = (a) => a.role === "superadmin" || a.permissions.includes(PERM_IMPORT);
+// Admins can always export; staff only with the explicit permission.
+const canExport = (a) => isAdminRole(a) || a.permissions.includes(PERM_EXPORT);
+const importerOnly = (req, res, next) =>
+  canImport(req.actor) ? next() : res.status(403).json({ message: "You do not have permission to import tasks." });
+
 router.use(verifyToken, loadActor);
 
 // ── shared pieces ────────────────────────────────────────────────────────────
-// Eligible assignee = approved AND not deactivated (FSR-SCH-003).
-const ELIGIBLE = { isApproved: true, isActive: { $ne: false } };
+// ELIGIBLE (approved AND not deactivated, FSR-SCH-003) comes from utils/notify.js.
 
 const populateSchedule = (query) =>
   query
-    .populate("assignedTo", "firstName surname")
+    .populate("assignedTo", "firstName surname isActive")
     .populate("createdBy", "firstName surname")
     .populate("completedBy", "firstName surname")
-    .populate("submission.by", "firstName surname");
+    .populate("submission.by", "firstName surname")
+    .populate("cancelledBy", "firstName surname")
+    .populate("cancellationRequestedBy", "firstName surname")
+    .populate("replacesSchedule", "title status")
+    .populate("deadlineHistory.setBy", "firstName surname");
 
 const dueKeyOf = (due) => new Date(due).toISOString().slice(0, 10);
+
+// FSR-SCH-035: a task's version is its last-change time in ms. Any save to the
+// task moves it, so "the task changed after it was opened" is one comparison.
+const versionOf = (doc) => new Date(doc.updatedAt ?? doc.createdAt ?? 0).getTime();
 
 // FSR-SCH-006 / 007: add the DERIVED flags. None of these is stored.
 //   overdue  - Pending and past the deadline (end of the due day, business tz)
@@ -64,6 +95,20 @@ const toClient = (doc, now = new Date()) => {
   o.overdue = pending && now.getTime() > new Date(deadline).getTime();
   o.dueToday = pending && key === businessTodayKey(now);
   o.awaitingApproval = pending && !!o.awaitingApproval;
+  o.version = versionOf(o); // send this back as baseVersion when proposing a correction
+
+  // FSR-SCH-013: original and revised deadlines, and timeliness judged from the
+  // accepted submission time (never the approval time). Submission, approval and
+  // days late are separate fields so the UI can show them separately.
+  const history = effectiveDeadlineHistory(o);
+  o.deadlineHistory = history;
+  o.originalDeadlineAt = history[0].deadlineAt;
+  o.originalDueDate = history[0].dueDate;
+  o.deadlineRevised = history.length > 1;
+  o.timeliness = timelinessOf(o);
+  // FSR-SCH-028: the person is deactivated but the task is still Pending, so an
+  // Admin needs to reassign or cancel it.
+  o.assigneeInactive = pending && o.assignedTo?.isActive === false;
   return o;
 };
 
@@ -85,9 +130,9 @@ const readOptionalText = (value, max, label) => {
   const clean = value.trim();
   return clean.length > max ? { error: `${label} must be ${max} characters or less.` } : { value: clean };
 };
-const checkAssignee = async (v) => {
+const checkAssignee = async (v, session = null) => {
   if (!isObjectIdString(v)) return { error: "Choose a valid person to assign this to." };
-  const u = await User.findOne({ _id: v, ...ELIGIBLE }).select("_id");
+  const u = await User.findOne({ _id: v, ...ELIGIBLE }).select("_id").session(session);
   return u ? { value: String(u._id) } : { error: "The person you picked could not be found, is not approved, or has been deactivated." };
 };
 const checkDue = (v) => {
@@ -103,45 +148,118 @@ const checkReason = (v) => {
     : { value: t };
 };
 
+// ── warnings that need an explicit "yes" (FSR-SCH-005, FSR-SCH-031) ───────────
+// Nothing here blocks for good: the server answers 409 { needsConfirmation,
+// warnings } and the request only goes through when it is sent again with the
+// matching confirm flag. The due date is NEVER moved automatically.
+const normTitle = (t) => String(t ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+
+const findDuplicates = async ({ title, assignedTo, dueKey, excludeId = null, session = null }) => {
+  const rows = await Schedule.find({
+    status: "pending", assignedTo,
+    dueDate: { $gte: new Date(`${dueKey}T00:00:00.000Z`), $lte: new Date(`${dueKey}T23:59:59.999Z`) },
+    ...(excludeId ? { _id: { $ne: excludeId } } : {}),
+  }).select("title").session(session);
+  const key = normTitle(title);
+  return rows.filter((r) => normTitle(r.title) === key);
+};
+
+const collectWarnings = async ({ title, assignedTo, dueKey, excludeId, checkDuplicate, checkDay, confirmDuplicate, confirmNonWorkingDay }) => {
+  const out = [];
+  if (checkDuplicate && !confirmDuplicate) {
+    const dups = await findDuplicates({ title, assignedTo, dueKey, excludeId });
+    if (dups.length) {
+      out.push({ type: "duplicate", message: `A Pending task named "${title}" for this person on ${dueKey} already exists. Continue anyway?` });
+    }
+  }
+  if (checkDay && !confirmNonWorkingDay) {
+    const st = dayStatus(dueKey);
+    if (!st.working) out.push({ type: "nonWorkingDay", message: `${dueKey} is ${st.reason}. The date will not be moved automatically. Keep this due date?` });
+  }
+  return out;
+};
+
+const needConfirm = (res, warnings) =>
+  res.status(409).json({ needsConfirmation: true, warnings, message: warnings.map((w) => w.message).join(" ") });
+
 // ── reviewers + notifications ────────────────────────────────────────────────
 // Only Super Admins review completions and corrections.
 const canReviewCompletion = (actor) => actor.role === "superadmin";
 
+// FSR-SCH-011: who may review a completion. Only a Super Admin, and never the
+// task's assignee (or the person who made the submission). Every other active
+// Super Admin is eligible, so a designated backup Super Admin can review when
+// the usual reviewer is the assignee or is away, under exactly the same rule.
+const reviewBarredFor = (task, actorId) =>
+  String(task.assignedTo?._id ?? task.assignedTo) === String(actorId) ||
+  (task.submission?.by && String(task.submission.by?._id ?? task.submission.by) === String(actorId));
+
 // Eligible reviewers for a completion: every active Super Admin except the
-// person who submitted it.
-const reviewerIds = async (excludeId) => {
+// assignee and the person who submitted it.
+const reviewerIds = async (...excludeIds) => {
+  const barred = new Set(excludeIds.filter(Boolean).map(String));
   const supers = await User.find({ role: "superadmin", ...ELIGIBLE }).select("_id");
-  return supers.map((u) => String(u._id)).filter((id) => id !== String(excludeId));
+  return supers.map((u) => String(u._id)).filter((id) => !barred.has(id));
 };
 
-// Writes one notification per recipient. The unique index drops repeats, so
-// retrying (or a double submit) never notifies anyone twice. A notification
-// failure is logged and never fails the request that caused it.
-const notify = async (recipients, { event, dedupeKey, scheduleId, title, message }) => {
-  const unique = [...new Set(recipients.map(String))];
-  if (!unique.length) return;
-  const docs = unique.map((recipient) => ({
-    recipient, event, dedupeKey: String(dedupeKey), schedule: scheduleId,
-    title, message, link: `/schedule?task=${scheduleId}`,
-  }));
+// FSR-SCH-011 / 014: approving needs an explicit "yes, I confirm" from the
+// caller, so a stray request can't approve or cancel anything.
+const needConfirmation = (req, res, what) => {
+  if (req.body?.confirmed === true) return true;
+  res.status(400).json({ message: `Please confirm to ${what}.`, confirmationRequired: true });
+  return false;
+};
+
+// ── atomic save (FSR-SCH-035) ────────────────────────────────────────────────
+// The task update, its history row and its notifications are committed together
+// or not at all. On a replica set / Atlas this is a real MongoDB transaction.
+// A standalone mongod cannot run transactions, so there the same steps run in
+// order and every finished step is undone if a later one fails.
+class Abort extends Error {
+  constructor(status, body) { super(body.message); this.status = status; this.body = body; }
+}
+const isTxUnsupported = (err) =>
+  err?.code === 20 || /Transaction numbers are only allowed|replica set member or mongos|transactions are not supported/i.test(err?.message || "");
+
+const runAtomic = async (work) => {
+  let session;
   try {
-    await Notification.insertMany(docs, { ordered: false });
+    session = await mongoose.startSession();
+    let out;
+    await session.withTransaction(async () => { out = await work(session, null); });
+    return out;
   } catch (err) {
-    const dupOnly = err?.code === 11000 || (err?.writeErrors?.length && err.writeErrors.every((w) => w.code === 11000 || w.err?.code === 11000));
-    if (!dupOnly) console.error("[schedules notify]", err);
+    if (!isTxUnsupported(err)) throw err;
+  } finally {
+    if (session) await session.endSession().catch(() => {});
+  }
+  const undo = [];
+  try {
+    return await work(null, undo);
+  } catch (err) {
+    for (const step of undo.reverse()) {
+      try { await step(); } catch (e) { console.error("[schedules undo]", e); }
+    }
+    throw err;
   }
 };
 
-const nameOf = (u) => (u ? `${u.firstName ?? ""} ${u.surname ?? ""}`.trim() : "someone");
+// notify() and nameOf() live in utils/notify.js. Each is called only after the
+// change it reports has been saved (FSR-SCH-026).
 
 // ── GET /schedules/config ────────────────────────────────────────────────────
-router.get("/config", (req, res) => {
+router.get("/config", async (req, res) => {
   try {
     res.json({
       timezone: BUSINESS_TIMEZONE, today: businessTodayKey(),
       titleMin: TITLE_MIN, titleMax: TITLE_MAX, textMax: TEXT_MAX, reasonMin: REASON_MIN,
       role: req.actor.role,
       canReview: canReviewCompletion(req.actor), // Super Admins only
+      canImport: canImport(req.actor), canExport: canExport(req.actor),
+      calendar: getCalendar(),
+      canRequestCancellation: req.actor.role === "superadmin",
+      archiveAfterDays: await getArchiveDays(),
+      canConfigure: req.actor.role === "superadmin",
     });
   } catch (err) {
     console.error("[schedules GET /config]", err);
@@ -149,10 +267,37 @@ router.get("/config", (req, res) => {
   }
 });
 
-// ── GET /schedules/assignees -people a task can be assigned to ───────────────
-router.get("/assignees", adminOnly, async (req, res) => {
+// ── PATCH /schedules/settings  { archiveAfterDays } (FSR-SCH-022) ────────────
+// Super Admins only. Days after a task is Completed or Cancelled before it moves
+// to the archive view. Nothing is deleted; the archive keeps full history.
+router.patch("/settings", superAdminOnly, async (req, res) => {
   try {
-    const users = await User.find(ELIGIBLE).select("firstName surname email role").sort({ firstName: 1, surname: 1 });
+    const n = req.body?.archiveAfterDays;
+    if (!Number.isInteger(n) || n < ARCHIVE_DAYS_MIN || n > ARCHIVE_DAYS_MAX) {
+      return res.status(400).json({ message: `Enter a whole number of days from ${ARCHIVE_DAYS_MIN} to ${ARCHIVE_DAYS_MAX}.` });
+    }
+    await ScheduleSettings.findOneAndUpdate(
+      { key: "schedule" }, { $set: { archiveAfterDays: n, updatedBy: req.actor.id } }, { upsert: true, new: true }
+    );
+    await archiveOldSchedules().catch((err) => console.error("[schedules settings archive]", err));
+    res.json({ archiveAfterDays: n });
+  } catch (err) {
+    console.error("[schedules PATCH /settings]", err);
+    res.status(500).json({ message: "Server error." });
+  }
+});
+
+// ── GET /schedules/assignees -people a task can be assigned to ───────────────
+// Admins and Super Admins: everyone eligible. An importer who is not an admin:
+// only the eligible people inside their own import scope (FSR-SCH-025).
+router.get("/assignees", async (req, res) => {
+  try {
+    let filter = ELIGIBLE;
+    if (!isAdminRole(req.actor)) {
+      if (!canImport(req.actor)) return res.status(403).json({ message: "Access denied." });
+      filter = { ...ELIGIBLE, _id: { $in: [req.actor.id, ...req.actor.scope] } };
+    }
+    const users = await User.find(filter).select("firstName surname email role").sort({ firstName: 1, surname: 1 });
     res.json(users);
   } catch (err) {
     console.error("[schedules GET /assignees]", err);
@@ -160,13 +305,182 @@ router.get("/assignees", adminOnly, async (req, res) => {
   }
 });
 
-// ── GET /schedules/notifications -the caller's own schedule notifications ────
+// ── Business calendar (FSR-SCH-031) ──────────────────────────────────────────
+// GET: any signed-in person. PUT: Super Admins only. The values are shared by
+// every rule below (non-working-day warnings, end-of-day alerts, the timezone).
+router.get("/calendar", (req, res) => res.json({ ...getCalendar(), today: businessTodayKey() }));
+
+router.put("/calendar", superAdminOnly, async (req, res) => {
+  try {
+    const v = validateCalendarInput(req.body);
+    if (v.errors) return res.status(400).json({ message: Object.values(v.errors)[0], errors: v.errors });
+    res.json({ ...(await saveCalendar(v.value, req.actor.id)), today: businessTodayKey() });
+  } catch (err) {
+    console.error("[schedules PUT /calendar]", err);
+    res.status(500).json({ message: "Server error." });
+  }
+});
+
+// ── PUT /schedules/access/:userId -who an importer may assign to (FSR-SCH-025) ─
+// Super Admins only. Body { scope: [userId, ...] }. The import PERMISSION itself
+// is granted through the normal permissions screen as "schedule:import".
+router.put("/access/:userId", superAdminOnly, async (req, res) => {
+  try {
+    if (!isObjectIdString(req.params.userId)) return res.status(400).json({ message: "Invalid user id." });
+    const scope = req.body?.scope;
+    if (!Array.isArray(scope) || !scope.every(isObjectIdString)) return res.status(400).json({ message: "scope must be a list of user ids." });
+    const unique = [...new Set(scope)];
+    const found = await User.countDocuments({ _id: { $in: unique }, ...ELIGIBLE });
+    if (found !== unique.length) return res.status(400).json({ message: "Every person in the scope must be approved and active." });
+    const user = await User.findByIdAndUpdate(req.params.userId, { $set: { scheduleScope: unique } }, { new: true }).select("scheduleScope");
+    if (!user) return res.status(404).json({ message: "User not found." });
+    res.json({ scope: user.scheduleScope });
+  } catch (err) {
+    console.error("[schedules PUT /access/:userId]", err);
+    res.status(500).json({ message: "Server error." });
+  }
+});
+
+// ── GET /schedules/export -CSV of authorized tasks (FSR-SCH-024) ─────────────
+// ?from=YYYY-MM-DD&to=YYYY-MM-DD&status=all|pending|overdue|completed|cancelled
+// The date range is on the DUE date. Active and archived tasks are both included.
+// Admins and Super Admins get every task; staff need the explicit permission and
+// only ever get tasks assigned to them. Every export and refusal is logged.
+const EXPORT_STATUSES = ["all", "pending", "overdue", "completed", "cancelled"];
+const EXPORT_MAX_ROWS = 10000;
+const csvCell = (v) => {
+  let t = v === null || v === undefined ? "" : String(v);
+  if (/^[=+\-@\t\r]/.test(t)) t = `'${t}`; // stop spreadsheet formulas from running
+  return /[",\n\r]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
+};
+const nameCell = (u) => (u ? `${u.firstName ?? ""} ${u.surname ?? ""}`.trim() : "");
+
+router.get("/export", async (req, res) => {
+  try {
+    const scope = isAdminRole(req.actor) ? "all" : "own";
+    const logBase = { user: req.actor.id, role: req.actor.role, scope };
+    if (!canExport(req.actor)) {
+      await ScheduleExportLog.create({ ...logBase, result: "denied" }).catch((e) => console.error("[schedules export log]", e));
+      return res.status(403).json({ message: "You do not have permission to export tasks." });
+    }
+
+    const status = typeof req.query.status === "string" && req.query.status ? req.query.status : "all";
+    if (!EXPORT_STATUSES.includes(status)) return res.status(400).json({ message: `status must be one of: ${EXPORT_STATUSES.join(", ")}.` });
+    const from = req.query.from ? parseDateKey(String(req.query.from)) : "";
+    const to = req.query.to ? parseDateKey(String(req.query.to)) : "";
+    if (req.query.from && !from) return res.status(400).json({ message: "From date must be a valid date (YYYY-MM-DD)." });
+    if (req.query.to && !to) return res.status(400).json({ message: "To date must be a valid date (YYYY-MM-DD)." });
+    if (from && to && from > to) return res.status(400).json({ message: "From date cannot be after the To date." });
+
+    const q = scope === "own" ? { assignedTo: req.actor.id } : {};
+    if (from || to) {
+      q.dueDate = {};
+      if (from) q.dueDate.$gte = new Date(`${from}T00:00:00.000Z`);
+      if (to) q.dueDate.$lte = new Date(`${to}T23:59:59.999Z`);
+    }
+    if (status === "overdue") {
+      q.status = "pending";
+      q.$or = [{ deadlineAt: { $lt: new Date() } }, { deadlineAt: null, dueDate: { $lt: new Date(`${businessTodayKey()}T00:00:00.000Z`) } }];
+    } else if (status !== "all") q.status = status;
+
+    const total = await Schedule.countDocuments(q);
+    if (total > EXPORT_MAX_ROWS) return res.status(413).json({ message: `This would export ${total} tasks. The limit is ${EXPORT_MAX_ROWS}. Narrow the date range or status.` });
+
+    const rows = await Schedule.find(q).sort({ dueDate: 1, _id: 1 })
+      .populate("assignedTo", "firstName surname email").populate("createdBy", "firstName surname")
+      .populate("completedBy", "firstName surname");
+    const now = new Date();
+    // "Archived" follows the SAME rule as the archive view (FSR-SCH-022 / 023): a
+    // Completed or Cancelled task older than the archive period, whether or not
+    // the hourly job has stamped it yet.
+    const archiveDays = await getArchiveDays();
+    const cutoff = archiveCutoff(archiveDays);
+    const archivedInfo = (r) => {
+      if (r.archivedAt) return { yes: true, at: r.archivedAt };
+      const closed = r.status === "completed" ? r.completedAt : r.status === "cancelled" ? r.cancelledAt : null;
+      if (closed && new Date(closed) < cutoff) return { yes: true, at: new Date(new Date(closed).getTime() + archiveDays * 86400000) };
+      return { yes: false, at: null };
+    };
+    const header = ["ID", "Title", "Description", "Assigned To", "Assignee Email", "Due Date", "Status", "Overdue", "Awaiting Approval",
+      "Created By", "Created At", "Completed At", "Completed By", "Archived", "Archived At"];
+    const lines = [header.map(csvCell).join(",")];
+    for (const r of rows) {
+      const t = toClient(r, now);
+      lines.push([
+        r._id, r.title, r.description, nameCell(r.assignedTo), r.assignedTo?.email ?? "", dueKeyOf(r.dueDate), r.status,
+        t.overdue ? "Yes" : "No", t.awaitingApproval ? "Yes" : "No", nameCell(r.createdBy), r.createdAt?.toISOString() ?? "",
+        r.completedAt?.toISOString() ?? "", nameCell(r.completedBy), archivedInfo(r).yes ? "Yes" : "No", archivedInfo(r).at?.toISOString() ?? "",
+      ].map(csvCell).join(","));
+    }
+
+    // Log first: if the log cannot be written, nothing is handed over.
+    await ScheduleExportLog.create({ ...logBase, result: "exported", from, to, status, rowCount: rows.length });
+
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="schedules_${from || "start"}_${to || "end"}_${status}.csv"`);
+    res.send("\uFEFF" + lines.join("\r\n") + "\r\n");
+  } catch (err) {
+    console.error("[schedules GET /export]", err);
+    res.status(500).json({ message: "The export could not be created. Nothing was downloaded." });
+  }
+});
+
+// ── Notification inbox (FSR-SCH-029) ─────────────────────────────────────────
+// GET /schedules/notifications -> { items, unreadCount }
+// The caller's own notifications, newest first, with a persisted read flag.
+// Access is checked again on EVERY read: if the person can no longer open the
+// related task (for example it was reassigned away from them) the task details
+// and link are removed, so nothing out of scope is disclosed.
 router.get("/notifications", async (req, res) => {
   try {
-    const rows = await Notification.find({ recipient: req.actor.id }).sort({ createdAt: -1 }).limit(100);
-    res.json(rows);
+    const rows = await Notification.find({ recipient: req.actor.id }).sort({ createdAt: -1, _id: -1 }).limit(100);
+    const ids = [...new Set(rows.map((r) => r.schedule && String(r.schedule)).filter(Boolean))];
+    const tasks = ids.length ? await Schedule.find({ _id: { $in: ids } }).select("assignedTo") : [];
+    const assigneeOf = new Map(tasks.map((t) => [String(t._id), String(t.assignedTo)]));
+    const admin = isAdminRole(req.actor);
+
+    const items = rows.map((r) => {
+      const assignee = r.schedule ? assigneeOf.get(String(r.schedule)) : undefined;
+      const allowed = !r.schedule || (assignee !== undefined && (admin || assignee === req.actor.id));
+      const base = { _id: r._id, type: r.type, event: r.event, createdAt: r.createdAt, read: !!r.readAt, readAt: r.readAt };
+      if (allowed) return { ...base, title: r.title, message: r.message, link: r.link, restricted: false };
+      if (r.public) return { ...base, title: r.title, message: r.message, link: "", restricted: true };
+      return {
+        ...base, title: "Task update",
+        message: "This update is about a task you no longer have access to.", link: "", restricted: true,
+      };
+    });
+    const unreadCount = await Notification.countDocuments({ recipient: req.actor.id, readAt: null });
+    res.json({ items, unreadCount });
   } catch (err) {
     console.error("[schedules GET /notifications]", err);
+    res.status(500).json({ message: "Server error." });
+  }
+});
+
+// PATCH /schedules/notifications/read-all -> mark everything of mine as read.
+router.patch("/notifications/read-all", async (req, res) => {
+  try {
+    await Notification.updateMany({ recipient: req.actor.id, readAt: null }, { $set: { readAt: new Date() } });
+    res.json({ unreadCount: 0 });
+  } catch (err) {
+    console.error("[schedules PATCH /notifications/read-all]", err);
+    res.status(500).json({ message: "Server error." });
+  }
+});
+
+// PATCH /schedules/notifications/:nid/read -> mark one of MY notifications read.
+// Someone else's notification looks the same as a missing one (404).
+router.patch("/notifications/:nid/read", async (req, res) => {
+  try {
+    if (!isObjectIdString(req.params.nid)) return res.status(400).json({ message: "Invalid notification id." });
+    const mine = await Notification.exists({ _id: req.params.nid, recipient: req.actor.id });
+    if (!mine) return res.status(404).json({ message: "Notification not found." });
+    await Notification.updateOne({ _id: req.params.nid, recipient: req.actor.id, readAt: null }, { $set: { readAt: new Date() } });
+    const unreadCount = await Notification.countDocuments({ recipient: req.actor.id, readAt: null });
+    res.json({ unreadCount });
+  } catch (err) {
+    console.error("[schedules PATCH /notifications/:nid/read]", err);
     res.status(500).json({ message: "Server error." });
   }
 });
@@ -193,6 +507,28 @@ router.get("/corrections", adminOnly, async (req, res) => {
   }
 });
 
+// ── GET /schedules/cancellations -cancellation requests, newest first ────────
+// ?status=proposed and/or ?schedule=<id>. Admins and Super Admins only.
+router.get("/cancellations", adminOnly, async (req, res) => {
+  try {
+    const q = {};
+    if (typeof req.query.status === "string") q.status = req.query.status;
+    if (req.query.schedule !== undefined) {
+      if (!isObjectIdString(req.query.schedule)) return res.status(400).json({ message: "Invalid schedule id." });
+      q.schedule = req.query.schedule;
+    }
+    const rows = await ScheduleCancellation.find(q)
+      .sort({ createdAt: -1 }).limit(200)
+      .populate("requestedBy", "firstName surname")
+      .populate("reviewedBy", "firstName surname")
+      .populate("schedule", "title");
+    res.json(rows);
+  } catch (err) {
+    console.error("[schedules GET /cancellations]", err);
+    res.status(500).json({ message: "Server error." });
+  }
+});
+
 // ── GET /schedules -the active list ──────────────────────────────────────────
 // FSR-SCH-008: Admins and Super Admins see every active task; any other
 // approved person sees ONLY the tasks assigned to them. Active = every pending
@@ -200,20 +536,88 @@ router.get("/corrections", adminOnly, async (req, res) => {
 // every request, so rows leave on time even if the cleanup job is late.
 router.get("/", async (req, res) => {
   try {
-    const cutoff = new Date(Date.now() - COMPLETED_RETENTION_DAYS * DAY_MS);
-    const active = {
-      $or: [
-        { status: "pending" },
-        { status: "completed", archivedAt: null, completedAt: { $gte: cutoff } },
-        { status: "cancelled", archivedAt: null, cancelledAt: { $gte: cutoff } },
-      ],
-    };
+    const cutoff = archiveCutoff(await getArchiveDays());
+    const active = activeFilter(cutoff);
     const filter = isAdminRole(req.actor) ? active : { $and: [active, { assignedTo: req.actor.id }] };
-    const rows = await populateSchedule(Schedule.find(filter).sort({ dueDate: 1 }));
+    // Same order the page uses (FSR-SCH-017): due date, creation time, id.
+    const rows = await populateSchedule(Schedule.find(filter).sort({ dueDate: 1, createdAt: 1, _id: 1 }));
     const now = new Date();
     res.json(rows.map((r) => toClient(r, now)));
   } catch (err) {
     console.error("[schedules GET /]", err);
+    res.status(500).json({ message: "Server error." });
+  }
+});
+
+// ── GET /schedules/archive -the read-only archive (FSR-SCH-023) ──────────────
+// Completed and Cancelled tasks older than the archive period, with full
+// history. Admins and Super Admins search every task; anyone else gets ONLY
+// their own archived tasks (the assignee filter is ignored for them, so another
+// person's history can't be reached by any query).
+// Query: q, status (completed|cancelled), assignee (admins), from, to (due-date
+// range, YYYY-MM-DD), page (1-based), limit (10|25|50|100).
+const escapeRe = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+router.get("/archive", async (req, res) => {
+  try {
+    const admin = isAdminRole(req.actor);
+    const cutoff = archiveCutoff(await getArchiveDays());
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = PAGE_SIZES.includes(parseInt(req.query.limit, 10)) ? parseInt(req.query.limit, 10) : PAGE_SIZES[0];
+
+    const and = [archivedFilter(cutoff)];
+    if (!admin) and.push({ assignedTo: new mongoose.Types.ObjectId(req.actor.id) });
+    else if (req.query.assignee) {
+      if (!isObjectIdString(req.query.assignee)) return res.status(400).json({ message: "Invalid assignee." });
+      and.push({ assignedTo: new mongoose.Types.ObjectId(req.query.assignee) });
+    }
+    if (req.query.status !== undefined && req.query.status !== "") {
+      if (!["completed", "cancelled"].includes(req.query.status)) return res.status(400).json({ message: "Status must be completed or cancelled." });
+      and.push({ status: req.query.status });
+    }
+    const from = req.query.from ? parseDateKey(req.query.from) : null;
+    const to = req.query.to ? parseDateKey(req.query.to) : null;
+    if ((req.query.from && !from) || (req.query.to && !to)) return res.status(400).json({ message: "Dates must be YYYY-MM-DD." });
+    if (from && to && from > to) return res.status(400).json({ message: "The 'from' date is after the 'to' date." });
+    if (from) and.push({ dueDate: { $gte: noonUtc(from) } });
+    if (to) and.push({ dueDate: { $lte: noonUtc(to) } });
+
+    const q = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 100) : "";
+    if (q) {
+      const re = new RegExp(escapeRe(q), "i");
+      const people = await User.find({ $or: [{ firstName: re }, { surname: re }] }).select("_id");
+      and.push({ $or: [{ title: re }, { description: re }, { assignedTo: { $in: people.map((u) => u._id) } }] });
+    }
+
+    const [out] = await Schedule.aggregate([
+      { $match: { $and: and } },
+      { $addFields: { transitionAt: { $ifNull: ["$completedAt", "$cancelledAt"] } } },
+      { $sort: { transitionAt: -1, _id: 1 } }, // latest transition first, id breaks ties
+      { $facet: { rows: [{ $skip: (page - 1) * limit }, { $limit: limit }], total: [{ $count: "n" }] } },
+    ]);
+    const rows = await Schedule.populate(out.rows, [
+      { path: "assignedTo", select: "firstName surname isActive", model: "User" },
+      { path: "createdBy", select: "firstName surname", model: "User" },
+      { path: "completedBy", select: "firstName surname", model: "User" },
+      { path: "cancelledBy", select: "firstName surname", model: "User" },
+      { path: "submission.by", select: "firstName surname", model: "User" },
+      { path: "submissionLog.submittedBy", select: "firstName surname", model: "User" },
+      { path: "submissionLog.rejectedBy", select: "firstName surname", model: "User" },
+    ]);
+
+    // Complete history: Admins also get every correction proposed for these tasks.
+    let byTask = {};
+    if (admin && rows.length) {
+      const corrs = await ScheduleCorrection.find({ schedule: { $in: rows.map((r) => r._id) } })
+        .sort({ createdAt: 1 }).populate("proposedBy", "firstName surname").populate("reviewedBy", "firstName surname").lean();
+      corrs.forEach((c) => { (byTask[String(c.schedule)] ??= []).push(c); });
+    }
+    const now = new Date();
+    res.json({
+      items: rows.map((r) => ({ ...toClient(r, now), ...(admin ? { corrections: byTask[String(r._id)] ?? [] } : {}) })),
+      total: out.total[0]?.n ?? 0, page, limit, archiveAfterDays: await getArchiveDays(),
+    });
+  } catch (err) {
+    console.error("[schedules GET /archive]", err);
     res.status(500).json({ message: "Server error." });
   }
 });
@@ -237,12 +641,69 @@ router.get("/:id", async (req, res) => {
   }
 });
 
+// ── GET /schedules/:id/history -the task's full history (FSR-SCH-016) ────────
+// Creator, created time, assignee, due date, every change (with who proposed it,
+// who approved it and why), every submission, the completion or cancellation
+// with actors and timestamps, and any replacement tasks. Same access as the
+// task itself: admins any task, everyone else only their own.
+router.get("/:id/history", async (req, res) => {
+  try {
+    if (!isObjectIdString(req.params.id)) return res.status(400).json({ message: "Invalid schedule id." });
+    const task = await loadOne(req.params.id);
+    if (!task) return res.status(404).json({ message: "Schedule not found." });
+    const assignee = String(task.assignedTo?._id ?? task.assignedTo);
+    if (!isAdminRole(req.actor) && assignee !== req.actor.id) {
+      return res.status(403).json({ message: "You do not have access to this task." });
+    }
+
+    const [corrections, cancellations, replacements, applied] = await Promise.all([
+      ScheduleCorrection.find({ schedule: task._id }).sort({ createdAt: 1 })
+        .populate("proposedBy", "firstName surname").populate("reviewedBy", "firstName surname").lean(),
+      ScheduleCancellation.find({ schedule: task._id }).sort({ createdAt: 1 })
+        .populate("requestedBy", "firstName surname").populate("reviewedBy", "firstName surname").lean(),
+      Schedule.find({ replacesSchedule: task._id }).sort({ createdAt: 1 })
+        .select("title createdAt createdBy assignedTo")
+        .populate("createdBy", "firstName surname").populate("assignedTo", "firstName surname").lean(),
+      // FSR-SCH-034: one row per SUCCESSFUL correction, written in the same atomic save.
+      ScheduleHistory.find({ schedule: task._id }).sort({ at: -1, _id: -1 }).lean(),
+    ]);
+
+    // Names for people who appear only as ids (the assignee inside a correction,
+    // or the person who made an earlier submission).
+    const ids = new Set();
+    for (const c of corrections) {
+      for (const side of [c.before, c.after]) if (side?.assignedTo) ids.add(String(side.assignedTo));
+    }
+    for (const l of task.submissionLog ?? []) {
+      if (l.submittedBy) ids.add(String(l.submittedBy));
+      if (l.rejectedBy) ids.add(String(l.rejectedBy));
+    }
+    const users = await User.find({ _id: { $in: [...ids] } }).select("firstName surname").lean();
+    const names = Object.fromEntries(users.map((u) => [String(u._id), nameOf(u)]));
+
+    res.json({
+      schedule: { _id: task._id, title: task.title, status: task.status },
+      deadlineHistory: task.deadlineHistory,
+      timeliness: task.timeliness,
+      events: buildHistory({ task, corrections, cancellations, replacements, names }),
+      // Newest first; previous and updated values of every changed field, with the
+      // assignee names as they were at the time (admins only: staff see the events).
+      corrections: isAdminRole(req.actor) ? applied : undefined,
+    });
+  } catch (err) {
+    console.error("[schedules GET /:id/history]", err);
+    res.status(500).json({ message: "Server error." });
+  }
+});
+
 // ── POST /schedules -create a schedule (FSR-SCH-001) ─────────────────────────
-// Admins and Super Admins only. Body: { title, description?, assignedTo, dueDate }.
+// Admins and Super Admins only. Body: { title, description?, assignedTo, dueDate,
+// replacesSchedule? }. replacesSchedule links a NEW task to a Completed or
+// Cancelled one (FSR-SCH-015); the original is not touched.
 // Anything else in the body (status, createdBy, completedAt...) is ignored.
 router.post("/", adminOnly, async (req, res) => {
   try {
-    const { title, description, assignedTo, dueDate } = req.body ?? {};
+    const { title, description, assignedTo, dueDate, replacesSchedule } = req.body ?? {};
 
     const t = checkTitle(title);
     if (t.error) return res.status(400).json({ message: t.error });
@@ -253,18 +714,164 @@ router.post("/", adminOnly, async (req, res) => {
     const due = checkDue(dueDate);
     if (due.error) return res.status(400).json({ message: due.error });
 
+    let replaces = null;
+    if (replacesSchedule !== undefined && replacesSchedule !== null && replacesSchedule !== "") {
+      if (!isObjectIdString(replacesSchedule)) return res.status(400).json({ message: "Choose a valid task to replace." });
+      const original = await Schedule.findById(replacesSchedule).select("status");
+      if (!original) return res.status(400).json({ message: "The task you want to replace could not be found." });
+      if (!TERMINAL_STATUSES.includes(original.status)) {
+        return res.status(400).json({ message: "Only a Completed or Cancelled task can have a replacement. A Pending task can be corrected instead." });
+      }
+      replaces = original._id;
+    }
+
+    // Duplicate and non-working-day warnings: nothing is created until the
+    // person explicitly confirms (confirmDuplicate / confirmNonWorkingDay).
+    const warnings = await collectWarnings({
+      title: t.value, assignedTo: a.value, dueKey: due.value, checkDuplicate: true, checkDay: true,
+      confirmDuplicate: req.body?.confirmDuplicate === true, confirmNonWorkingDay: req.body?.confirmNonWorkingDay === true,
+    });
+    if (warnings.length) return needConfirm(res, warnings);
+
+    const now = new Date();
+    const deadlineAt = endOfBusinessDay(due.value);
     const created = await Schedule.create({
       title: t.value,
       description: d.value,
       assignedTo: a.value,
       dueDate: noonUtc(due.value),
-      deadlineAt: endOfBusinessDay(due.value),
+      deadlineAt,
+      // FSR-SCH-013: the first entry is the original deadline.
+      deadlineHistory: [{ dueDate: noonUtc(due.value), deadlineAt, effectiveFrom: now, setBy: req.actor.id, reason: "Original deadline" }],
+      replacesSchedule: replaces,
       createdBy: req.actor.id,
+    });
+    // FSR-SCH-026: tell the assignee, once the task is saved.
+    const me = await User.findById(req.actor.id).select("firstName surname");
+    await notify([a.value], {
+      event: "task_assigned", dedupeKey: created._id, scheduleId: created._id,
+      title: "New task assigned to you",
+      message: `${nameOf(me)} assigned you "${created.title}", due ${due.value}.`,
     });
     res.status(201).json(await loadOne(created._id));
   } catch (err) {
     console.error("[schedules POST /]", err);
     res.status(500).json({ message: "Server error." });
+  }
+});
+
+// ── POST /schedules/bulk -import tasks from a file (FSR-SCH-025) ─────────────
+// Body { items: [{ title, description?, assignedTo, dueDate }], dryRun?, confirmNonWorkingDay? }
+// Only people with the Schedule import permission (Super Admins always). Up to
+// 500 rows. dryRun:true only checks and reports every row. A real import checks
+// every row again and saves ALL of them in one atomic batch, or none: a single
+// bad row, duplicate or out-of-scope assignee rejects the whole batch. Rows are
+// stamped with the importer and a batch id. No second approval is needed.
+const IMPORT_MAX_ROWS = 500;
+
+const validateBatch = async (items, actor, session = null) => {
+  const rows = items.map((_, index) => ({ index, errors: [], duplicate: false, nonWorking: null }));
+  const clean = [];
+  const ids = new Set();
+  items.forEach((it, i) => {
+    const row = rows[i];
+    const t = checkTitle(it?.title); if (t.error) row.errors.push(t.error);
+    const d = readOptionalText(it?.description, TEXT_MAX, "Description"); if (d.error) row.errors.push(d.error);
+    const due = checkDue(it?.dueDate); if (due.error) row.errors.push(due.error);
+    if (!isObjectIdString(it?.assignedTo)) row.errors.push("Choose a valid person to assign this to.");
+    else ids.add(it.assignedTo);
+    clean[i] = { title: t.value, description: d.value ?? "", dueKey: due.value, assignedTo: it?.assignedTo };
+  });
+
+  // Active, approved staff only, and only inside the importer's scope.
+  const eligible = new Set(
+    (await User.find({ _id: { $in: [...ids] }, ...ELIGIBLE }).select("_id").session(session)).map((u) => String(u._id))
+  );
+  const scope = isAdminRole(actor) ? null : new Set([actor.id, ...actor.scope]);
+  rows.forEach((row, i) => {
+    const id = clean[i].assignedTo;
+    if (!isObjectIdString(id)) return;
+    if (!eligible.has(id)) row.errors.push("That person could not be found, is not approved, or has been deactivated.");
+    else if (scope && !scope.has(id)) row.errors.push("That person is outside the staff you are allowed to assign to.");
+  });
+
+  // Duplicates: a Pending task with the same normalized title, person and date,
+  // already saved or earlier in this same file. Always rejected.
+  const good = rows.filter((r) => !r.errors.length).map((r) => clean[r.index]);
+  if (good.length) {
+    const days = good.map((g) => g.dueKey).sort();
+    const existing = await Schedule.find({
+      status: "pending", assignedTo: { $in: [...new Set(good.map((g) => g.assignedTo))] },
+      dueDate: { $gte: new Date(`${days[0]}T00:00:00.000Z`), $lte: new Date(`${days[days.length - 1]}T23:59:59.999Z`) },
+    }).select("title assignedTo dueDate").session(session);
+    const keyOf = (title, who, day) => [normTitle(title), String(who), day].join("|");
+    const seen = new Set(existing.map((e) => keyOf(e.title, e.assignedTo, dueKeyOf(e.dueDate))));
+    rows.forEach((row) => {
+      if (row.errors.length) return;
+      const c = clean[row.index];
+      const k = keyOf(c.title, c.assignedTo, c.dueKey);
+      if (seen.has(k)) row.duplicate = true; else seen.add(k);
+      const st = dayStatus(c.dueKey);
+      if (!st.working) row.nonWorking = st.reason;
+    });
+  }
+  return { rows, clean };
+};
+
+router.post("/bulk", importerOnly, async (req, res) => {
+  try {
+    const { items, dryRun, confirmNonWorkingDay } = req.body ?? {};
+    if (!Array.isArray(items) || !items.length) return res.status(400).json({ message: "Send at least one row to import." });
+    if (items.length > IMPORT_MAX_ROWS) return res.status(400).json({ message: `An import can have at most ${IMPORT_MAX_ROWS} rows (you sent ${items.length}).` });
+
+    if (dryRun === true) {
+      const { rows } = await validateBatch(items, req.actor);
+      return res.json({ rows });
+    }
+
+    const batchId = new mongoose.Types.ObjectId();
+    try {
+      await runAtomic(async (session, undo) => {
+        const { rows, clean } = await validateBatch(items, req.actor, session);
+        const bad = rows.filter((r) => r.errors.length || r.duplicate);
+        if (bad.length) {
+          throw new Abort(422, { message: `Import rejected: ${bad.length} row${bad.length === 1 ? "" : "s"} with errors or duplicates. Nothing was saved.`, rows });
+        }
+        const offDays = rows.filter((r) => r.nonWorking);
+        if (offDays.length && confirmNonWorkingDay !== true) {
+          const warning = { type: "nonWorkingDay", message: `${offDays.length} task${offDays.length === 1 ? " has a" : "s have"} due date${offDays.length === 1 ? "" : "s"} on a non-working day or holiday. Dates will not be moved automatically. Import them with these dates?` };
+          throw new Abort(409, { needsConfirmation: true, warnings: [warning], message: warning.message, rows });
+        }
+        const docs = clean.map((c) => ({
+          title: c.title, description: c.description, assignedTo: c.assignedTo,
+          dueDate: noonUtc(c.dueKey), deadlineAt: endOfBusinessDay(c.dueKey),
+          // FSR-SCH-013: the first entry is the original deadline.
+          deadlineHistory: [{ dueDate: noonUtc(c.dueKey), deadlineAt: endOfBusinessDay(c.dueKey), effectiveFrom: new Date(), setBy: req.actor.id, reason: "Original deadline (import)" }],
+          createdBy: req.actor.id, importedBy: req.actor.id, importBatchId: batchId,
+        }));
+        if (undo) undo.push(() => Schedule.deleteMany({ importBatchId: batchId })); // standalone fallback
+        await Schedule.insertMany(docs, session ? { session } : {});
+      });
+    } catch (err) {
+      if (err instanceof Abort) return res.status(err.status).json(err.body);
+      throw err;
+    }
+
+    const saved = await populateSchedule(Schedule.find({ importBatchId: batchId }).sort({ dueDate: 1, createdAt: 1, _id: 1 }));
+    // FSR-SCH-026: each assignee is told about their new task(s), after the batch is saved.
+    const me = await User.findById(req.actor.id).select("firstName surname");
+    for (const r of saved) {
+      await notify([r.assignedTo?._id ?? r.assignedTo], {
+        event: "task_assigned", dedupeKey: r._id, scheduleId: r._id,
+        title: "New task assigned to you",
+        message: `${nameOf(me)} assigned you "${r.title}", due ${dueKeyOf(r.dueDate)}.`,
+      });
+    }
+    const now = new Date();
+    res.status(201).json({ created: saved.map((r) => toClient(r, now)), count: saved.length, batchId });
+  } catch (err) {
+    console.error("[schedules POST /bulk]", err);
+    res.status(500).json({ message: "The import could not be saved, so nothing was imported. Please try again." });
   }
 });
 
@@ -279,20 +886,27 @@ router.patch("/:id/submit-completion", async (req, res) => {
     const note = readOptionalText(req.body?.note, TEXT_MAX, "Note");
     if (note.error) return res.status(400).json({ message: note.error });
 
-    const existing = await Schedule.findById(req.params.id).select("assignedTo status title");
+    const existing = await Schedule.findById(req.params.id).select("assignedTo status title dueDate deadlineAt");
     if (!existing) return res.status(404).json({ message: "Schedule not found." });
     if (String(existing.assignedTo) !== req.actor.id) {
       return res.status(403).json({ message: "Only the person this task is assigned to can submit it as complete." });
     }
 
+    // FSR-SCH-013: the submission time is the server's clock at the moment it is
+    // accepted, and it is stored with the deadline that applies right now. Any
+    // later deadline change or a slow approval can't change whether it was on time.
+    // Resubmitting after a return is a new submission with its own time.
     const submissionId = new mongoose.Types.ObjectId();
+    const at = new Date();
+    const deadlineAt = existing.deadlineAt ?? endOfBusinessDay(dueKeyOf(existing.dueDate));
     const updated = await Schedule.findOneAndUpdate(
-      { _id: req.params.id, status: "pending", assignedTo: req.actor.id, awaitingApproval: { $ne: true } },
-      { $set: { awaitingApproval: true, submission: { sid: submissionId, by: req.actor.id, at: new Date(), note: note.value } } },
+      // dueDate is pinned: if a due-date change lands between the read and this write, retry
+      { _id: req.params.id, status: "pending", assignedTo: req.actor.id, awaitingApproval: { $ne: true }, dueDate: existing.dueDate },
+      { $set: { awaitingApproval: true, submission: { sid: submissionId, by: req.actor.id, at, dueDate: existing.dueDate, deadlineAt, note: note.value } } },
       { new: true }
     );
     if (!updated) {
-      return res.status(409).json({ message: "This task can't be submitted: it is already awaiting approval or is no longer pending." });
+      return res.status(409).json({ message: "This task can't be submitted: it is already awaiting approval, is no longer pending, or its due date just changed. Reload and try again." });
     }
 
     const me = await User.findById(req.actor.id).select("firstName surname");
@@ -309,13 +923,14 @@ router.patch("/:id/submit-completion", async (req, res) => {
   }
 });
 
-// PATCH /schedules/:id/approve-completion  -a reviewer completes the task.
-// Super Admins only; never the person who submitted it.
+// PATCH /schedules/:id/approve-completion  { confirmed: true }
+// FSR-SCH-011: a Super Admin completes the task. Never the assignee or the
+// person who submitted it, and an Admin without the Super Admin role can't.
 // One atomic update, so the first approval wins and can't be overwritten.
 router.patch("/:id/approve-completion", async (req, res) => {
   try {
     if (!isObjectIdString(req.params.id)) return res.status(400).json({ message: "Invalid schedule id." });
-    if (!canReviewCompletion(req.actor)) return res.status(403).json({ message: "Only a reviewer can approve completion." });
+    if (!canReviewCompletion(req.actor)) return res.status(403).json({ message: "Only a Super Admin can approve completion." });
 
     const task = await Schedule.findById(req.params.id);
     if (!task) return res.status(404).json({ message: "Schedule not found." });
@@ -323,25 +938,56 @@ router.patch("/:id/approve-completion", async (req, res) => {
     if (task.status !== "pending" || !task.awaitingApproval || !task.submission) {
       return res.status(409).json({ message: "This task has no completion awaiting approval." });
     }
-    if (String(task.submission.by) === req.actor.id) {
-      return res.status(403).json({ message: "You cannot approve a completion you submitted." });
+    if (reviewBarredFor(task, req.actor.id)) {
+      return res.status(403).json({ message: "You cannot approve a task assigned to you. A different Super Admin must review it." });
     }
+    if (!needConfirmation(req, res, "approve this completion")) return;
+
+    // FSR-SCH-013: judged by when staff submitted, against the deadline that
+    // applied then. The approval time is recorded next to it, not used in it.
+    const approvedAt = new Date();
+    const sub = task.submission;
+    const deadlineEntry = sub.deadlineAt
+      ? { deadlineAt: sub.deadlineAt, dueDate: sub.dueDate ?? task.dueDate }
+      : timelinessOf(task.toObject());
+    const timeliness = computeTimeliness({
+      submittedAt: sub.at,
+      deadlineAt: deadlineEntry.deadlineAt,
+      dueDate: deadlineEntry.dueDate instanceof Date ? deadlineEntry.dueDate.toISOString().slice(0, 10) : deadlineEntry.dueDate,
+      approvedAt,
+    });
 
     const updated = await Schedule.findOneAndUpdate(
       { _id: task._id, status: "pending", awaitingApproval: true, "submission.sid": task.submission.sid },
       {
         $set: {
           status: "completed", awaitingApproval: false,
-          completedAt: new Date(), completedBy: req.actor.id, completionNote: task.submission.note || "",
+          completedAt: approvedAt, completedBy: req.actor.id, completionNote: task.submission.note || "",
+          completionTimeliness: timeliness,
         },
       },
       { new: true }
     );
     if (!updated) return res.status(409).json({ message: "This schedule was already decided by someone else." });
 
+    // A cancellation request that was still open can no longer apply.
+    await ScheduleCancellation.updateMany(
+      { schedule: task._id, status: "proposed" },
+      { $set: { status: "stale", staleReason: "the task was completed first." } }
+    );
+    await ScheduleCorrection.updateMany(
+      { schedule: task._id, status: "proposed" },
+      { $set: { status: "stale", staleReason: "the task was completed first." } }
+    );
+
     await notify([task.assignedTo], {
       event: "completion_approved", dedupeKey: task.submission.sid, scheduleId: task._id,
       title: "Task completion approved", message: `Your completion of "${task.title}" was approved.`,
+    });
+    // FSR-SCH-026: the creator is told too (a person who is both gets one).
+    await notify([task.createdBy], {
+      event: "completion_approved", dedupeKey: task.submission.sid, scheduleId: task._id,
+      title: "Task completed", message: `"${task.title}" was completed.`,
     });
     res.json(await loadOne(updated._id));
   } catch (err) {
@@ -350,22 +996,24 @@ router.patch("/:id/approve-completion", async (req, res) => {
   }
 });
 
-// PATCH /schedules/:id/reject-completion  { reason? }  -send it back.
-// The task returns to plain Pending; the submission is kept in submissionLog.
+// PATCH /schedules/:id/reject-completion  { reason }  -return it for correction.
+// FSR-SCH-011: same reviewers as approval, and a 3-500 character reason is
+// required. The task stays Pending, the assignee is notified with the reason,
+// and the submission is kept in submissionLog.
 router.patch("/:id/reject-completion", async (req, res) => {
   try {
     if (!isObjectIdString(req.params.id)) return res.status(400).json({ message: "Invalid schedule id." });
-    if (!canReviewCompletion(req.actor)) return res.status(403).json({ message: "Only a reviewer can send a completion back." });
-    const reason = readOptionalText(req.body?.reason, TEXT_MAX, "Reason");
-    if (reason.error) return res.status(400).json({ message: reason.error });
+    if (!canReviewCompletion(req.actor)) return res.status(403).json({ message: "Only a Super Admin can return a completion for correction." });
+    const reason = checkReason(req.body?.reason);
+    if (reason.error) return res.status(400).json({ message: reason.error, errors: { reason: reason.error } });
 
     const task = await Schedule.findById(req.params.id);
     if (!task) return res.status(404).json({ message: "Schedule not found." });
     if (task.status !== "pending" || !task.awaitingApproval || !task.submission) {
       return res.status(409).json({ message: "This task has no completion awaiting approval." });
     }
-    if (String(task.submission.by) === req.actor.id) {
-      return res.status(403).json({ message: "You cannot review a completion you submitted." });
+    if (reviewBarredFor(task, req.actor.id)) {
+      return res.status(403).json({ message: "You cannot review a task assigned to you. A different Super Admin must review it." });
     }
 
     const sub = task.submission;
@@ -387,7 +1035,7 @@ router.patch("/:id/reject-completion", async (req, res) => {
     await notify([task.assignedTo], {
       event: "completion_rejected", dedupeKey: sub.sid, scheduleId: task._id,
       title: "Task completion sent back",
-      message: `Your completion of "${task.title}" was sent back${reason.value ? `: ${reason.value}` : "."}`,
+      message: `Your completion of "${task.title}" was returned for correction. Reason: ${reason.value}`,
     });
     res.json(await loadOne(updated._id));
   } catch (err) {
@@ -416,6 +1064,18 @@ router.post("/:id/corrections", adminOnly, async (req, res) => {
     if (!task) return res.status(404).json({ message: "Schedule not found." });
     if (task.status !== "pending") {
       return res.status(409).json({ message: "Only Pending tasks can be corrected. Completed and Cancelled tasks cannot be edited or reassigned." });
+    }
+
+    // FSR-SCH-035: the task must still be the version the person opened.
+    const baseVersion = Number(body.baseVersion);
+    if (body.baseVersion === undefined || body.baseVersion === null || !Number.isFinite(baseVersion)) {
+      return res.status(400).json({ message: "The task version is missing. Reload the task and try again." });
+    }
+    if (baseVersion !== versionOf(task)) {
+      return res.status(409).json({
+        conflict: true, version: versionOf(task),
+        message: "This task was changed after you opened it. Reload it to see the latest values, then make your correction again.",
+      });
     }
 
     const before = {};
@@ -459,6 +1119,16 @@ router.post("/:id/corrections", adminOnly, async (req, res) => {
     }
 
     const changed = Object.keys(after);
+    if (changed.length) {
+      // FSR-SCH-005 / 031: warn about a duplicate or a non-working-day deadline.
+      const warnings = await collectWarnings({
+        title: after.title ?? task.title, assignedTo: after.assignedTo ?? String(task.assignedTo),
+        dueKey: after.dueDate ?? currentDue, excludeId: task._id,
+        checkDuplicate: ["title", "assignedTo", "dueDate"].some((k) => k in after), checkDay: "dueDate" in after,
+        confirmDuplicate: body.confirmDuplicate === true, confirmNonWorkingDay: body.confirmNonWorkingDay === true,
+      });
+      if (warnings.length) return needConfirm(res, warnings);
+    }
     if (!changed.length) return res.status(400).json({ message: "Nothing would change. Edit at least one field or pick a different person." });
 
     const kinds = [];
@@ -468,7 +1138,8 @@ router.post("/:id/corrections", adminOnly, async (req, res) => {
     let correction;
     try {
       correction = await ScheduleCorrection.create({
-        schedule: task._id, proposedBy: req.actor.id, reason: reason.value, kinds, before, after,
+        schedule: task._id, proposedBy: req.actor.id, reason: reason.value, kinds, before, after, baseVersion,
+        confirmedDuplicate: body.confirmDuplicate === true, confirmedNonWorkingDay: body.confirmNonWorkingDay === true,
       });
     } catch (err) {
       if (err?.code === 11000) return res.status(409).json({ message: "This task already has a correction waiting for approval." });
@@ -494,131 +1165,185 @@ const markStale = (id, why) =>
   ScheduleCorrection.updateOne({ _id: id, status: { $in: ["proposed", "approved"] } }, { $set: { status: "stale", staleReason: why } });
 
 // PATCH /schedules/:id/corrections/:cid/approve
-// A Super Admin who is NOT the proposer. The proposal is checked again against
-// the task as it is now (still Pending, values unchanged, assignee still
-// eligible, date not past). If anything moved, it is marked stale and the task
-// is left as it was.
+// A Super Admin who is NOT the proposer. Everything is checked again against the
+// task as it is now: still Pending, still the SAME VERSION the proposer opened,
+// values unchanged, assignee still eligible, date not past. If anything moved,
+// the correction is marked stale and the task is left exactly as it was.
+// The task update, the history row and the notifications commit as one unit.
 router.patch("/:id/corrections/:cid/approve", superAdminOnly, async (req, res) => {
   try {
     if (!isObjectIdString(req.params.id) || !isObjectIdString(req.params.cid)) {
       return res.status(400).json({ message: "Invalid id." });
     }
-    const corr = await ScheduleCorrection.findOne({ _id: req.params.cid, schedule: req.params.id });
-    if (!corr) return res.status(404).json({ message: "Correction not found." });
-    if (corr.status !== "proposed") return res.status(409).json({ message: `This correction is already ${corr.status}.` });
-    if (String(corr.proposedBy) === req.actor.id) {
-      return res.status(403).json({ message: "You cannot approve your own correction. A different Super Admin must approve it." });
-    }
 
-    const task = await Schedule.findById(req.params.id);
-    if (!task) return res.status(404).json({ message: "Schedule not found." });
+    let result;
+    try {
+      result = await runAtomic(async (session, undo) => {
+        const so = session ? { session } : {};
+        const reg = (fn) => { if (undo) undo.push(fn); };
+        const stale = (why) =>
+          new Abort(409, { message: `This correction is out of date and was not applied: ${why}`, stale: true, why });
 
-    const stale = async (why) => {
-      await markStale(corr._id, why);
-      return res.status(409).json({ message: `This correction is out of date and was not applied: ${why}`, stale: true });
-    };
+        const corr = await ScheduleCorrection.findOne({ _id: req.params.cid, schedule: req.params.id }, null, so);
+        if (!corr) throw new Abort(404, { message: "Correction not found." });
+        if (corr.status !== "proposed") throw new Abort(409, { message: `This correction is already ${corr.status}.` });
+        if (String(corr.proposedBy) === req.actor.id) {
+          throw new Abort(403, { message: "You cannot approve your own correction. A different Super Admin must approve it." });
+        }
 
-    if (task.status !== "pending") return stale("the task is no longer Pending.");
+        const task = await Schedule.findById(req.params.id, null, so);
+        if (!task) throw new Abort(404, { message: "Schedule not found." });
+        if (task.status !== "pending") throw stale("the task is no longer Pending.");
+        if (versionOf(task) !== corr.baseVersion) throw stale("the task was changed after this correction was proposed.");
 
-    const { before, after } = corr;
-    if (after.title !== undefined) {
-      if (task.title !== before.title) return stale("the title changed since this was proposed.");
-      const v = checkTitle(after.title); if (v.error) return stale(v.error);
-    }
-    if (after.description !== undefined) {
-      if ((task.description || "") !== (before.description || "")) return stale("the description changed since this was proposed.");
-      const v = readOptionalText(after.description, TEXT_MAX, "Description"); if (v.error) return stale(v.error);
-    }
-    if (after.dueDate !== undefined) {
-      if (dueKeyOf(task.dueDate) !== before.dueDate) return stale("the due date changed since this was proposed.");
-      const v = checkDue(after.dueDate); if (v.error) return stale(v.error);
-    }
-    if (after.assignedTo !== undefined) {
-      if (String(task.assignedTo) !== before.assignedTo) return stale("the assignee changed since this was proposed.");
-      const v = await checkAssignee(after.assignedTo); if (v.error) return stale(v.error);
-    }
+        const { before, after } = corr;
+        if (after.title !== undefined) {
+          if (task.title !== before.title) throw stale("the title changed since this was proposed.");
+          const v = checkTitle(after.title); if (v.error) throw stale(v.error);
+        }
+        if (after.description !== undefined) {
+          if ((task.description || "") !== (before.description || "")) throw stale("the description changed since this was proposed.");
+          const v = readOptionalText(after.description, TEXT_MAX, "Description"); if (v.error) throw stale(v.error);
+        }
+        if (after.dueDate !== undefined) {
+          if (dueKeyOf(task.dueDate) !== before.dueDate) throw stale("the due date changed since this was proposed.");
+          const v = checkDue(after.dueDate); if (v.error) throw stale(v.error);
+        }
+        if (after.assignedTo !== undefined) {
+          if (String(task.assignedTo) !== before.assignedTo) throw stale("the assignee changed since this was proposed.");
+          const v = await checkAssignee(after.assignedTo, session); if (v.error) throw stale(v.error); // eligibility, re-checked now
+        }
 
-    // Claim the correction first, so two reviewers can't both apply it.
-    const claimed = await ScheduleCorrection.findOneAndUpdate(
-      { _id: corr._id, status: "proposed" },
-      { $set: { status: "approved", reviewedBy: req.actor.id, reviewedAt: new Date() } },
-      { new: true }
-    );
-    if (!claimed) return res.status(409).json({ message: "This correction was already decided by someone else." });
+        // Warnings must have been confirmed by the proposer (FSR-SCH-005 / 031).
+        // Checked again now, because other tasks and the calendar may have moved.
+        if (["title", "assignedTo", "dueDate"].some((k) => after[k] !== undefined) && !corr.confirmedDuplicate) {
+          const dups = await findDuplicates({
+            title: after.title ?? task.title, assignedTo: after.assignedTo ?? String(task.assignedTo),
+            dueKey: after.dueDate ?? dueKeyOf(task.dueDate), excludeId: task._id, session,
+          });
+          if (dups.length) throw stale("a matching Pending task now exists and the duplicate was not confirmed.");
+        }
+        if (after.dueDate !== undefined && !corr.confirmedNonWorkingDay) {
+          const st = dayStatus(after.dueDate);
+          if (!st.working) throw stale(`the new due date is ${st.reason} and was not confirmed.`);
+        }
 
-    const set = {};
-    // Pin the submission state we just read, so a completion decided in the
-    // meantime makes this correction stale instead of being overwritten.
-    const match = { _id: task._id, status: "pending" };
-    if (task.awaitingApproval && task.submission) {
-      match.awaitingApproval = true;
-      match["submission.sid"] = task.submission.sid;
-    } else {
-      match.awaitingApproval = { $ne: true };
-    }
-    const update = { $set: set };
-    if (after.title !== undefined) { set.title = after.title; match.title = before.title; }
-    if (after.description !== undefined) {
-      set.description = after.description;
-      match.description = before.description ? before.description : { $in: ["", null] };
-    }
-    if (after.dueDate !== undefined) {
-      set.dueDate = noonUtc(after.dueDate);
-      set.deadlineAt = endOfBusinessDay(after.dueDate);
-      match.dueDate = { $gte: new Date(`${before.dueDate}T00:00:00.000Z`), $lte: new Date(`${before.dueDate}T23:59:59.999Z`) };
-    }
-    if (after.assignedTo !== undefined) {
-      set.assignedTo = after.assignedTo;
-      match.assignedTo = before.assignedTo;
-      // FSR-SCH-033: a reassignment clears "Awaiting approval", and the earlier
-      // submission is kept in the task's history.
-      if (task.awaitingApproval && task.submission) {
-        const sub = task.submission;
-        set.awaitingApproval = false;
-        set.submission = null;
-        update.$push = {
-          submissionLog: {
-            submissionId: sub.sid, submittedBy: sub.by, submittedAt: sub.at, note: sub.note,
-            rejectedBy: null, rejectedAt: new Date(), reason: "Task was reassigned to another person.",
+        // 1. Claim the correction, so two reviewers can't both apply it.
+        const historyId = new mongoose.Types.ObjectId();
+        const claimed = await ScheduleCorrection.findOneAndUpdate(
+          { _id: corr._id, status: "proposed" },
+          { $set: { status: "approved", reviewedBy: req.actor.id, reviewedAt: new Date(), historyId } },
+          { new: true, ...so }
+        );
+        if (!claimed) throw new Abort(409, { message: "This correction was already decided by someone else." });
+        reg(() => ScheduleCorrection.updateOne({ _id: corr._id, status: "approved" }, { $set: { status: "proposed", reviewedBy: null, reviewedAt: null, historyId: null } }));
+
+        // 2. Update the task. The match pins the exact version we just validated,
+        //    so a concurrent change makes this find nothing instead of overwriting.
+        const set = {};
+        const restore = {};
+        const match = { _id: task._id, status: "pending", updatedAt: task.updatedAt ?? { $exists: false } };
+        const push = {};
+        const update = { $set: set };
+        if (after.title !== undefined) { set.title = after.title; restore.title = task.title; }
+        if (after.description !== undefined) { set.description = after.description; restore.description = task.description ?? ""; }
+        if (after.dueDate !== undefined) {
+          set.dueDate = noonUtc(after.dueDate);
+          set.deadlineAt = endOfBusinessDay(after.dueDate);
+          restore.dueDate = task.dueDate; restore.deadlineAt = task.deadlineAt;
+          // FSR-SCH-013: keep the original deadline and add the revised one. A task
+          // made before deadline history existed has its current deadline saved first.
+          const revised = {
+            dueDate: set.dueDate, deadlineAt: set.deadlineAt, effectiveFrom: new Date(),
+            setBy: req.actor.id, reason: corr.reason, correction: corr._id,
+          };
+          const oldHistory = task.toObject().deadlineHistory ?? [];
+          if (oldHistory.length) push.deadlineHistory = revised;
+          else set.deadlineHistory = [...effectiveDeadlineHistory(task.toObject()), revised];
+          restore.deadlineHistory = oldHistory;
+        }
+        let pushedLog = null;
+        if (after.assignedTo !== undefined) {
+          set.assignedTo = after.assignedTo;
+          restore.assignedTo = task.assignedTo;
+          // FSR-SCH-033: a reassignment clears "Awaiting approval"; the earlier
+          // submission stays in the task's submission history.
+          if (task.awaitingApproval && task.submission) {
+            const sub = task.submission;
+            set.awaitingApproval = false;
+            set.submission = null;
+            restore.awaitingApproval = true; restore.submission = sub;
+            pushedLog = {
+              submissionId: sub.sid, submittedBy: sub.by, submittedAt: sub.at, note: sub.note,
+              rejectedBy: null, rejectedAt: new Date(), reason: "Task was reassigned to another person.",
+            };
+            push.submissionLog = pushedLog;
+          }
+        }
+        if (Object.keys(push).length) update.$push = push;
+        const applied = await Schedule.findOneAndUpdate(match, update, { new: true, ...so });
+        if (!applied) throw stale("the task changed while it was being approved.");
+        reg(() => Schedule.updateOne(
+          { _id: task._id, updatedAt: applied.updatedAt },
+          {
+            $set: { ...restore, updatedAt: task.updatedAt },
+            ...(pushedLog ? { $pull: { submissionLog: { submissionId: pushedLog.submissionId, reason: pushedLog.reason } } } : {}),
           },
-        };
-      }
-    }
+          { timestamps: false }
+        ));
 
-    const applied = await Schedule.findOneAndUpdate(match, update, { new: true });
-    if (!applied) {
-      await markStale(corr._id, "the task changed while it was being approved.");
-      return res.status(409).json({ message: "The task changed while approving, so the correction was not applied.", stale: true });
-    }
+        // 3. History row (FSR-SCH-034): who, when, why, and old -> new for every changed field.
+        const nameQ = (id) => User.findById(id).select("firstName surname").session(session ?? null);
+        const [oldU, newU, actorU] = await Promise.all([
+          nameQ(task.assignedTo), nameQ(applied.assignedTo), nameQ(corr.proposedBy),
+        ]);
+        const approverU = await nameQ(req.actor.id);
+        const reassigned = after.assignedTo !== undefined;
+        const changes = Object.keys(after).map((field) => ({
+          field, from: before[field], to: after[field],
+          fromLabel: field === "assignedTo" ? nameOf(oldU) : "", toLabel: field === "assignedTo" ? nameOf(newU) : "",
+        }));
+        const when = new Date();
+        reg(() => ScheduleHistory.deleteOne({ _id: historyId }));
+        await ScheduleHistory.create([{
+          _id: historyId, schedule: task._id, correction: corr._id, kinds: corr.kinds,
+          actedBy: { id: corr.proposedBy, name: nameOf(actorU) },
+          approvedBy: { id: req.actor.id, name: nameOf(approverU) },
+          reason: corr.reason, proposedAt: corr.createdAt, at: when, changes,
+          previousAssignee: reassigned ? { id: task.assignedTo, name: nameOf(oldU) } : null,
+          newAssignee: reassigned ? { id: applied.assignedTo, name: nameOf(newU) } : null,
+        }], so);
 
-    // Tell everyone the change touches: the assignee for an edit; the old and
-    // the new assignee for a reassignment.
-    const affected = [before.assignedTo ?? String(task.assignedTo), after.assignedTo ?? String(task.assignedTo)];
-    const reassigned = after.assignedTo !== undefined;
-    const [oldU, newU] = await Promise.all([
-      User.findById(before.assignedTo ?? task.assignedTo).select("firstName surname"),
-      User.findById(after.assignedTo ?? task.assignedTo).select("firstName surname"),
-    ]);
-    const titleFor = (id) => {
-      if (!reassigned) return "Task updated";
-      return id === before.assignedTo ? "Task reassigned" : "Task assigned to you";
-    };
-    const msgFor = (id) => {
-      if (!reassigned) return `"${applied.title}" was updated. Reason: ${corr.reason}`;
-      if (id === before.assignedTo) return `"${task.title}" was reassigned from you to ${nameOf(newU)}. Reason: ${corr.reason}`;
-      return `"${applied.title}" was reassigned to you from ${nameOf(oldU)}. Reason: ${corr.reason}`;
-    };
-    for (const id of [...new Set(affected)]) {
-      await notify([id], {
-        event: "correction_applied", dedupeKey: corr._id, scheduleId: task._id,
-        title: titleFor(id), message: msgFor(id),
+        // 4. Notifications (strict: a failure aborts the whole save).
+        //    The previous assignee has lost access, so their message carries no task details.
+        const oldId = String(task.assignedTo);
+        const newId = String(applied.assignedTo);
+        reg(() => Notification.deleteMany({ event: "correction_applied", dedupeKey: String(corr._id) }));
+        await notify([...new Set([oldId, newId])], {
+          event: "correction_applied", dedupeKey: corr._id, scheduleId: task._id,
+          title: (id) => (!reassigned ? "Task updated" : id === oldId ? "Task reassigned" : "Task assigned to you"),
+          message: (id) => {
+            if (!reassigned) return `"${applied.title}" was updated. Reason: ${corr.reason}`;
+            if (id === oldId) return "A task that was assigned to you has been reassigned. You no longer have access to it.";
+            return `"${applied.title}" was reassigned to you from ${nameOf(oldU)}. Reason: ${corr.reason}`;
+          },
+          public: (id) => reassigned && id === oldId,
+        }, { session, strict: true });
+
+        return { applied, claimed };
       });
+    } catch (err) {
+      if (err instanceof Abort) {
+        if (err.body.stale) await markStale(req.params.cid, err.body.why);
+        return res.status(err.status).json(err.body);
+      }
+      throw err; // anything else: the save rolled back, nothing changed
     }
 
-    res.json({ schedule: await loadOne(applied._id), correction: claimed });
+    res.json({ schedule: await loadOne(result.applied._id), correction: result.claimed });
   } catch (err) {
     console.error("[schedules PATCH corrections approve]", err);
-    res.status(500).json({ message: "Server error." });
+    res.status(500).json({ message: "The correction could not be saved, so nothing was changed. Please try again." });
   }
 });
 
@@ -651,6 +1376,161 @@ router.patch("/:id/corrections/:cid/reject", superAdminOnly, async (req, res) =>
     res.json(claimed);
   } catch (err) {
     console.error("[schedules PATCH corrections reject]", err);
+    res.status(500).json({ message: "Server error." });
+  }
+});
+
+// ── Cancellation: request → second Super Admin approves (FSR-SCH-014) ────────
+// Only a Pending task (including one awaiting approval) can be cancelled. Any
+// submission is kept on the task. Cancelling needs two different Super Admins.
+
+// POST /schedules/:id/cancellation  { reason, confirmed: true }
+router.post("/:id/cancellation", superAdminOnly, async (req, res) => {
+  try {
+    if (!isObjectIdString(req.params.id)) return res.status(400).json({ message: "Invalid schedule id." });
+    const reason = checkReason(req.body?.reason);
+    if (reason.error) return res.status(400).json({ message: reason.error, errors: { reason: reason.error } });
+    if (!needConfirmation(req, res, "request this cancellation")) return;
+
+    const task = await Schedule.findById(req.params.id);
+    if (!task) return res.status(404).json({ message: "Schedule not found." });
+    if (task.status !== "pending") {
+      return res.status(409).json({ message: "Only Pending tasks can be cancelled. Completed and Cancelled tasks are final." });
+    }
+
+    let request;
+    try {
+      request = await ScheduleCancellation.create({ schedule: task._id, requestedBy: req.actor.id, reason: reason.value });
+    } catch (err) {
+      if (err?.code === 11000) return res.status(409).json({ message: "This task already has a cancellation request waiting for approval." });
+      throw err;
+    }
+
+    const me = await User.findById(req.actor.id).select("firstName surname");
+    await notify(await reviewerIds(req.actor.id), {
+      event: "cancellation_requested", dedupeKey: request._id, scheduleId: task._id,
+      title: "Task cancellation awaiting approval",
+      message: `${nameOf(me)} asked to cancel "${task.title}": ${reason.value}`,
+    });
+
+    res.status(201).json(request);
+  } catch (err) {
+    console.error("[schedules POST /:id/cancellation]", err);
+    res.status(500).json({ message: "Server error." });
+  }
+});
+
+// PATCH /schedules/:id/cancellation/:cid/approve  { confirmed: true }
+// A Super Admin who is NOT the requester. Checked again against the task as it
+// is now; if it is no longer Pending the request is marked stale.
+router.patch("/:id/cancellation/:cid/approve", superAdminOnly, async (req, res) => {
+  try {
+    if (!isObjectIdString(req.params.id) || !isObjectIdString(req.params.cid)) {
+      return res.status(400).json({ message: "Invalid id." });
+    }
+    const request = await ScheduleCancellation.findOne({ _id: req.params.cid, schedule: req.params.id });
+    if (!request) return res.status(404).json({ message: "Cancellation request not found." });
+    if (request.status !== "proposed") return res.status(409).json({ message: `This cancellation request is already ${request.status}.` });
+    if (String(request.requestedBy) === req.actor.id) {
+      return res.status(403).json({ message: "You cannot approve your own cancellation request. A different Super Admin must approve it." });
+    }
+    if (!needConfirmation(req, res, "approve this cancellation")) return;
+
+    const task = await Schedule.findById(req.params.id);
+    if (!task) return res.status(404).json({ message: "Schedule not found." });
+    const stale = async (why) => {
+      await ScheduleCancellation.updateOne({ _id: request._id, status: { $in: ["proposed", "approved"] } }, { $set: { status: "stale", staleReason: why } });
+      return res.status(409).json({ message: `This cancellation request is out of date and was not applied: ${why}`, stale: true });
+    };
+    if (task.status !== "pending") return stale("the task is no longer Pending.");
+
+    // Claim the request first, so two reviewers can't both apply it.
+    const claimed = await ScheduleCancellation.findOneAndUpdate(
+      { _id: request._id, status: "proposed" },
+      { $set: { status: "approved", reviewedBy: req.actor.id, reviewedAt: new Date() } },
+      { new: true }
+    );
+    if (!claimed) return res.status(409).json({ message: "This cancellation request was already decided by someone else." });
+
+    // Only a still-Pending task matches, so a completion approved in the meantime wins.
+    // The submission (if any) is deliberately left in place.
+    const updated = await Schedule.findOneAndUpdate(
+      { _id: task._id, status: "pending" },
+      {
+        $set: {
+          status: "cancelled", awaitingApproval: false,
+          cancelledAt: claimed.reviewedAt, cancelledBy: req.actor.id,
+          cancellationReason: request.reason, cancellationRequestedBy: request.requestedBy,
+        },
+      },
+      { new: true }
+    );
+    if (!updated) {
+      await ScheduleCancellation.updateOne({ _id: request._id }, { $set: { status: "stale", staleReason: "the task changed while it was being approved." } });
+      return res.status(409).json({ message: "The task changed while approving, so it was not cancelled.", stale: true });
+    }
+
+    // A correction that was still open can no longer apply.
+    await ScheduleCorrection.updateMany(
+      { schedule: task._id, status: "proposed" },
+      { $set: { status: "stale", staleReason: "the task was cancelled." } }
+    );
+
+    // Tell the assigned staff, and the Super Admin who asked.
+    await notify([task.assignedTo], {
+      event: "cancellation_approved", dedupeKey: request._id, scheduleId: task._id,
+      title: "Task cancelled",
+      message: `"${task.title}" was cancelled. Reason: ${request.reason}${task.awaitingApproval && task.submission ? " Your submission has been kept on the record." : ""}`,
+    });
+    // FSR-SCH-026: the task's creator is told as well (anyone who is also the
+    // assignee or the requester already has a notification, and only gets one).
+    await notify([task.createdBy].filter((id) => ![String(task.assignedTo), String(request.requestedBy)].includes(String(id))), {
+      event: "cancellation_approved_creator", dedupeKey: request._id, scheduleId: task._id,
+      title: "Task cancelled", message: `"${task.title}" was cancelled. Reason: ${request.reason}`,
+    });
+    await notify([request.requestedBy].filter((id) => String(id) !== String(task.assignedTo)), {
+      event: "cancellation_approved_requester", dedupeKey: request._id, scheduleId: task._id,
+      title: "Cancellation approved", message: `Your request to cancel "${task.title}" was approved.`,
+    });
+
+    res.json({ schedule: await loadOne(updated._id), cancellation: claimed });
+  } catch (err) {
+    console.error("[schedules PATCH cancellation approve]", err);
+    res.status(500).json({ message: "Server error." });
+  }
+});
+
+// PATCH /schedules/:id/cancellation/:cid/reject  { note? }
+// A Super Admin turns the request down. The task is left exactly as it was.
+router.patch("/:id/cancellation/:cid/reject", superAdminOnly, async (req, res) => {
+  try {
+    if (!isObjectIdString(req.params.id) || !isObjectIdString(req.params.cid)) {
+      return res.status(400).json({ message: "Invalid id." });
+    }
+    const note = readOptionalText(req.body?.note, TEXT_MAX, "Note");
+    if (note.error) return res.status(400).json({ message: note.error });
+
+    const claimed = await ScheduleCancellation.findOneAndUpdate(
+      { _id: req.params.cid, schedule: req.params.id, status: "proposed" },
+      { $set: { status: "rejected", reviewedBy: req.actor.id, reviewedAt: new Date(), reviewNote: note.value } },
+      { new: true }
+    );
+    if (!claimed) {
+      const exists = await ScheduleCancellation.exists({ _id: req.params.cid, schedule: req.params.id });
+      return exists
+        ? res.status(409).json({ message: "This cancellation request was already decided." })
+        : res.status(404).json({ message: "Cancellation request not found." });
+    }
+    const task = await Schedule.findById(req.params.id).select("title");
+    if (String(claimed.requestedBy) !== req.actor.id) {
+      await notify([claimed.requestedBy], {
+        event: "cancellation_rejected", dedupeKey: claimed._id, scheduleId: claimed.schedule,
+        title: "Cancellation request rejected", message: `Your request to cancel "${task?.title ?? "a task"}" was rejected.`,
+      });
+    }
+    res.json(claimed);
+  } catch (err) {
+    console.error("[schedules PATCH cancellation reject]", err);
     res.status(500).json({ message: "Server error." });
   }
 });

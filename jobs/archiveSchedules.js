@@ -1,37 +1,29 @@
 import Schedule from "../models/Schedule.js";
+import { DEFAULT_ARCHIVE_DAYS } from "../models/ScheduleSettings.js";
+import { getArchiveDays, archiveCutoff, archivedFilter } from "../utils/scheduleSettings.js";
 
-export const COMPLETED_RETENTION_DAYS = 21;
-const DAY_MS = 24 * 60 * 60 * 1000;
-const HOUR_MS = 60 * 60 * 1000;
+export const COMPLETED_RETENTION_DAYS = DEFAULT_ARCHIVE_DAYS; // the default; Super Admins can change it
 
-// Soft-removes completed schedules older than the retention window. Nothing is
-// deleted, so the history stays available for audits. Safe to run any number of
-// times. GET /schedules also filters by date on every request, so a row still
-// disappears on time even if this job is late or the server was down.
+// FSR-SCH-022. Moves Completed and Cancelled tasks to the archive view once
+// they are older than the configured period (default 21 days after the
+// transition). NOTHING IS DELETED: the rows keep their full history.
+// What happens to archived records at the end of their retention period is
+// governed by NFSR-GEN-014 and is not implemented here.
+//
+// `archivedAt` is an audit stamp. Which tasks count as archived is decided from
+// the transition date on every request, so a changed setting takes effect at
+// once. If the period is made longer, tasks that fall back inside it lose the
+// stamp again. Safe to run any number of times.
 export const archiveOldSchedules = async () => {
-  const cutoff = new Date(Date.now() - COMPLETED_RETENTION_DAYS * DAY_MS);
-  const done = await Schedule.updateMany(
-    { status: "completed", archivedAt: null, completedAt: { $lte: cutoff } },
+  const days = await getArchiveDays();
+  const cutoff = archiveCutoff(days);
+  const stamped = await Schedule.updateMany(
+    { archivedAt: null, ...archivedFilter(cutoff) },
     { $set: { archivedAt: new Date() } }
   );
-  const cancelled = await Schedule.updateMany(
-    { status: "cancelled", archivedAt: null, cancelledAt: { $lte: cutoff } },
-    { $set: { archivedAt: new Date() } }
+  await Schedule.updateMany(
+    { archivedAt: { $ne: null }, $nor: [archivedFilter(cutoff)] },
+    { $set: { archivedAt: null } }
   );
-  return done.modifiedCount + cancelled.modifiedCount;
-};
-
-// Runs once at startup, then every hour. No extra package needed.
-export const startScheduleArchiver = () => {
-  const run = async () => {
-    try {
-      const count = await archiveOldSchedules();
-      if (count) console.log(`[schedules] archived ${count} completed schedule(s)`);
-    } catch (err) {
-      console.error("[schedules] archive job failed:", err.message);
-    }
-  };
-  run();
-  const timer = setInterval(run, HOUR_MS);
-  timer.unref?.(); // don't keep the process alive just for this timer
+  return stamped.modifiedCount;
 };

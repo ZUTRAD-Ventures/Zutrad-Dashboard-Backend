@@ -24,19 +24,39 @@ const extractToken = (req) => {
 // ── verifyToken ─────────────────────────────────────────────────────
 // Confirms the request carries a valid JWT and attaches the decoded
 // user id + role onto req for downstream handlers to use.
-export const verifyToken = (req, res, next) => {
+// It also checks the account is still allowed in, on EVERY request (one small
+// lookup), so deactivating someone takes effect straight away in every module
+// and not only at their next login: a deactivated account gets 403 with
+// code ACCOUNT_DEACTIVATED, a deleted one gets 401.
+export const ACCOUNT_DEACTIVATED = "ACCOUNT_DEACTIVATED";
+export const DEACTIVATED_MESSAGE = "This account has been deactivated. Please contact an administrator.";
+
+export const verifyToken = async (req, res, next) => {
   const token = extractToken(req);
   if (!token) return res.status(401).json({ message: "No token provided." });
 
+  let payload;
   try {
-    const payload = jwt.verify(token, process.env.JWT_SECRET);
-    req.userId = payload.id;
-    req.userRole = payload.role;
-    req.userPermissions = Array.isArray(payload.permissions) ? payload.permissions : [];
-    next();
+    payload = jwt.verify(token, process.env.JWT_SECRET);
   } catch {
     return res.status(401).json({ message: "Invalid or expired token." });
   }
+
+  try {
+    const account = await User.findById(payload.id).select("isActive").lean();
+    if (!account) return res.status(401).json({ message: "This account no longer exists." });
+    if (account.isActive === false) {
+      return res.status(403).json({ message: DEACTIVATED_MESSAGE, code: ACCOUNT_DEACTIVATED });
+    }
+  } catch (err) {
+    console.error("[verifyToken]", err);
+    return res.status(500).json({ message: "Server error." });
+  }
+
+  req.userId = payload.id;
+  req.userRole = payload.role;
+  req.userPermissions = Array.isArray(payload.permissions) ? payload.permissions : [];
+  next();
 };
 
 // ── requirePermission ───────────────────────────────────────────────
@@ -98,23 +118,4 @@ export const requireSuperAdmin = (req, res, next) => {
     return res.status(403).json({ message: "Superadmin access required." });
   }
   next();
-};
-
-// ── loadActiveUser ──────────────────────────────────────────────────
-// Run AFTER verifyToken. The JWT carries the role/permissions the user had at
-// login, so revoking a permission would not bite until the token expires.
-// This re-reads the user so access decisions use their CURRENT role and
-// permissions, and rejects accounts that no longer exist or are unapproved.
-export const loadActiveUser = async (req, res, next) => {
-  try {
-    const user = await User.findById(req.userId).select("role permissions isApproved");
-    if (!user || !user.isApproved) {
-      return res.status(401).json({ message: "Account is not active." });
-    }
-    req.userRole = user.role;
-    req.userPermissions = Array.isArray(user.permissions) ? user.permissions : [];
-    next();
-  } catch {
-    return res.status(500).json({ message: "Server error." });
-  }
 };

@@ -13,6 +13,9 @@ const UserSchema = new mongoose.Schema({
   permissions:   { type: [String], default: [] },
   isFirstLogin:  { type: Boolean, default: true },
   isApproved:    { type: Boolean, default: false }, // ← ties into your pending signups flow
+  // FSR-SCH-025: staff this person may assign tasks to when importing (set by a
+  // Super Admin). Empty = themselves only. Admins and Super Admins are not limited.
+  scheduleScope: { type: [mongoose.Schema.Types.ObjectId], default: [] },
   // false = deactivated: kept for history but cannot be assigned new tasks.
   isActive:      { type: Boolean, default: true },
 
@@ -37,4 +40,4 @@ UserSchema.methods.toSafeObject = function () {
   return safe; // includes isApproved, isFirstLogin, role, permissions, settings, etc.
 };
 
-export default mongoose.model("User", UserSchema);
+export default mongoose.model("User", UserSchema);
