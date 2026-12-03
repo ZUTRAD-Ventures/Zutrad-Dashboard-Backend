@@ -119,3 +119,22 @@ export const requireSuperAdmin = (req, res, next) => {
   }
   next();
 };
+
+// ── loadActiveUser ──────────────────────────────────────────────────
+// Run AFTER verifyToken. The JWT carries the role/permissions the user had at
+// login, so revoking a permission would not bite until the token expires.
+// This re-reads the user so access decisions use their CURRENT role and
+// permissions, and rejects accounts that no longer exist or are unapproved.
+export const loadActiveUser = async (req, res, next) => {
+  try {
+    const user = await User.findById(req.userId).select("role permissions isApproved");
+    if (!user || !user.isApproved) {
+      return res.status(401).json({ message: "Account is not active." });
+    }
+    req.userRole = user.role;
+    req.userPermissions = Array.isArray(user.permissions) ? user.permissions : [];
+    next();
+  } catch {
+    return res.status(500).json({ message: "Server error." });
+  }
+};

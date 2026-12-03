@@ -16,14 +16,15 @@ const ALLOWED_SIGNUP_ROLES = ["engineer", "management", "administrator"];
 // All grantable pages. Used to give a freshly promoted administrator full
 // access by default. Must stay in sync with AVAILABLE_PAGES on the frontend
 // (userManagement.logic.js) -if a page is added there, add it here too.
-const ALL_PAGES = ["store", "supply", "maintenance", "reports"];
+// "reportSubmit" is the separate permission to SUBMIT reports; "reports" only opens the module.
+const ALL_PAGES = ["store", "supply", "maintenance", "reports", "reportSubmit"];
 
 const getDefaultPermissions = (role) => {
-  if (role === "engineer") return ["reports", "maintenance"];
-  if (role === "management") return ["reports", "supply"];
+  if (role === "engineer") return ["reports", "reportSubmit", "maintenance"];
+  if (role === "management") return ["reports", "reportSubmit", "supply"];
   if (role === "administrator") return [...ALL_PAGES];
   if (role === "superadmin") return [];
-  return ["reports"];
+  return ["reports", "reportSubmit"];
 };
 
 // ── small guard used by both /signup and /login ──────────────────────
@@ -395,6 +396,7 @@ router.patch("/users/:id/permissions", verifyToken, requireAdmin, async (req, re
 
   try {
     const target = await User.findById(req.params.id).select("role permissions");
+    const target = await User.findById(req.params.id).select("role permissions");
     if (!target) return res.status(404).json({ message: "User not found." });
 
     if (target.role === "superadmin") {
@@ -412,7 +414,7 @@ router.patch("/users/:id/permissions", verifyToken, requireAdmin, async (req, re
 
     const user = await User.findByIdAndUpdate(
       req.params.id,
-      { permissions },
+      { permissions: nextPermissions },
       { new: true }
     ).select("-passwordHash");
 
