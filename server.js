@@ -10,13 +10,29 @@ import reportRoutes from "./routes/report.js";
 import supplyRoutes from "./routes/supply.js";
 import calendarRoutes from "./routes/calendar.js";
 import scheduleRoutes from "./routes/schedule.js";
-import { startScheduleArchiver } from "./jobs/archiveSchedules.js";
-import { startReportArchiver } from "./jobs/archiveReports.js";
+import { startScheduleJobs } from "./jobs/scheduleJobs.js";
+import { startEndOfDayAlerts } from "./jobs/endOfDayAlerts.js";
+import { loadCalendar } from "./utils/businessCalendar.js";
+import BusinessCalendar from "./models/BusinessCalendar.js";
+import ScheduleExportLog from "./models/ScheduleExportLog.js";
+import ScheduleHistory from "./models/ScheduleHistory.js";
+import ScheduleCorrection from "./models/ScheduleCorrection.js";
+import ScheduleCancellation from "./models/ScheduleCancellation.js";
+import ScheduleSettings from "./models/ScheduleSettings.js";
+import Notification from "./models/Notification.js";
 dotenv.config();
-connectDB().then(() => {
-  startScheduleArchiver();
-  startReportArchiver();
-});
+// Make sure the collections and indexes exist up front: MongoDB transactions
+// (used for atomic corrections and imports) cannot create collections on older servers.
+const SCHEDULE_MODELS = [ScheduleHistory, ScheduleCorrection, ScheduleCancellation, ScheduleSettings, Notification, BusinessCalendar, ScheduleExportLog];
+connectDB()
+  .then(() =>
+    Promise.all(SCHEDULE_MODELS.map((m) => m.createCollection().catch(() => {}).then(() => m.syncIndexes().catch((e) => console.error("[indexes]", e.message)))))
+  )
+  .then(loadCalendar) // the shared business calendar (timezone, working days, holidays)
+  .then(() => {
+    startScheduleJobs(); // archive + overdue alerts (hourly)
+    startEndOfDayAlerts(); // 16:30 / 17:00 style alerts (every minute, deduplicated)
+  });
 const app = express();
 app.use(cors());
 // 1mb so a 500-row store import fits in one request
