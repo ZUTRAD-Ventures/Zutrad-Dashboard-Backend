@@ -119,3 +119,23 @@ export const requireSuperAdmin = (req, res, next) => {
   }
   next();
 };
+
+// ── loadActiveUser ──────────────────────────────────────────────────
+// Run AFTER verifyToken. Re-reads the signed-in user from the database so
+// routes use their CURRENT role and permissions (not the ones frozen into the
+// token when they logged in). Blocks deactivated or deleted accounts.
+export const loadActiveUser = async (req, res, next) => {
+  try {
+    const account = await User.findById(req.userId).select("role permissions isActive").lean();
+    if (!account) return res.status(401).json({ message: "This account no longer exists." });
+    if (account.isActive === false) {
+      return res.status(403).json({ message: DEACTIVATED_MESSAGE, code: ACCOUNT_DEACTIVATED });
+    }
+    req.userRole = account.role;
+    req.userPermissions = Array.isArray(account.permissions) ? account.permissions : [];
+    next();
+  } catch (err) {
+    console.error("[loadActiveUser]", err);
+    return res.status(500).json({ message: "Server error." });
+  }
+};
