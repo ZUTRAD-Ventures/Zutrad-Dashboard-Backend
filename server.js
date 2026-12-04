@@ -20,17 +20,30 @@ import ScheduleCorrection from "./models/ScheduleCorrection.js";
 import ScheduleCancellation from "./models/ScheduleCancellation.js";
 import ScheduleSettings from "./models/ScheduleSettings.js";
 import Notification from "./models/Notification.js";
+import ScheduleAudit from "./models/ScheduleAudit.js";
+import PendingNotification from "./models/PendingNotification.js";
+import mongoose from "mongoose";
 dotenv.config();
 // Make sure the collections and indexes exist up front: MongoDB transactions
 // (used for atomic corrections and imports) cannot create collections on older servers.
-const SCHEDULE_MODELS = [ScheduleHistory, ScheduleCorrection, ScheduleCancellation, ScheduleSettings, Notification, BusinessCalendar, ScheduleExportLog];
+const SCHEDULE_MODELS = [ScheduleHistory, ScheduleCorrection, ScheduleCancellation, ScheduleSettings, Notification, BusinessCalendar, ScheduleExportLog, ScheduleAudit, PendingNotification];
 connectDB()
   .then(() =>
     Promise.all(SCHEDULE_MODELS.map((m) => m.createCollection().catch(() => {}).then(() => m.syncIndexes().catch((e) => console.error("[indexes]", e.message)))))
   )
+  .then(async () => {
+    // NFSR-SCH-001: Schedule saves are atomic only on a replica set (or Atlas). Say so
+    // loudly instead of silently falling back to the slower undo-based path.
+    try {
+      const hello = await mongoose.connection.db.admin().command({ hello: 1 });
+      if (!hello.setName && hello.msg !== "isdbgrid") {
+        console.warn("[schedules] WARNING: MongoDB is not a replica set, so Schedule corrections cannot use transactions. Use a replica set (a one-node replica set is fine) in production.");
+      }
+    } catch { /* not worth stopping the server for */ }
+  })
   .then(loadCalendar) // the shared business calendar (timezone, working days, holidays)
   .then(() => {
-    startScheduleJobs(); // archive + overdue alerts (hourly)
+    startScheduleJobs(); // every minute: overdue reminders + notification retries; archive at least hourly
     startEndOfDayAlerts(); // 16:30 / 17:00 style alerts (every minute, deduplicated)
   });
 const app = express();

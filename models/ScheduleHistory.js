@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import immutableRecords from "../utils/immutableRecords.js";
 
 // ── ScheduleHistory (FSR-SCH-034) ─────────────────────────────────────────────
 // One row per SUCCESSFUL correction (edit and/or reassignment). It is written in
@@ -37,5 +38,9 @@ const ScheduleHistorySchema = new mongoose.Schema(
   },
   { timestamps: false }
 );
+
+// NFSR-SCH-009: append-only. The routes have no way to change or delete a row and
+// the data layer refuses it too.
+ScheduleHistorySchema.plugin(immutableRecords, { name: "Task change history" });
 
 export default mongoose.model("ScheduleHistory", ScheduleHistorySchema);
