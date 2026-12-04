@@ -11,7 +11,9 @@ import User from "../models/User.js";
 import Notification from "../models/Notification.js";
 import AuditLog from "../models/AuditLog.js";
 import { verifyToken, loadActiveUser, requireSuperAdmin } from "../middleware/auth.js";
-import { validateReportInput, validateReason, parseListQuery } from "../utils/reportInput.js";
+import { validateReportInput, validateReason, parseListQuery, parsePaging } from "../utils/reportInput.js";
+import { sendFailure, describeFailure } from "../utils/httpErrors.js";
+import { checkReportIntegrity } from "../utils/reportIntegrity.js";
 import { toCsv } from "../utils/csv.js";
 import { classifyReport, deletionBlockers, retentionEndsAt, TERMINAL_STATUSES } from "../utils/reportRetention.js";
 import {
@@ -256,8 +258,17 @@ const resolveClientReference = async (clientId) => {
 // missing field.
 const versionFilter = (version) => (version === 1 ? { $in: [1, null] } : version);
 
-const removeFiles = (paths) =>
-  Promise.all(paths.map((p) => fs.promises.unlink(p).catch(() => {})));
+// Deletes files and returns the ones that could NOT be removed (a file that is
+// already gone counts as removed). Callers that must tell the truth about
+// deletion (the exceptional permanent deletion) use the result; the others
+// are cleaning up after a failed request and can ignore it.
+const removeFiles = async (paths) => {
+  const failed = [];
+  await Promise.all(paths.map((p) => fs.promises.unlink(p).catch((err) => {
+    if (err?.code !== "ENOENT") failed.push({ file: path.basename(p), code: err?.code ?? "UNKNOWN" });
+  })));
+  return failed;
+};
 
 /* ────────────────────────────────────────────────────────────────────────────
    UPLOAD HANDLING (FSR-REP-003)
@@ -321,11 +332,17 @@ router.get("/", async (req, res) => {
   try {
     const parsed = parseListQuery(req.query);
     if (parsed.error) return res.status(400).json({ message: parsed.error });
+    const paging = parsePaging(req.query);
+    if (paging.error) return res.status(400).json({ message: paging.error });
     const filter = { $and: [await scopedFilter(req, parsed.q), statusClause(parsed.status)] };
-    const reports = await populateReport(Report.find(filter).sort({ createdAt: -1 }));
+    // One page at a time (NFSR-REP-005). _id is the tie-breaker so that two
+    // reports created in the same millisecond never swap places between pages.
+    const reports = await populateReport(
+      Report.find(filter).sort({ createdAt: -1, _id: -1 }).skip((paging.page - 1) * paging.limit).limit(paging.limit)
+    );
     res.json(reports.map((r) => present(r, req)));
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    sendFailure(res, err);
   }
 });
 
@@ -348,7 +365,7 @@ router.get("/summary", async (req, res) => {
     ]);
     res.json({ all, pending, approved, rejected, withdrawn, archived });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    sendFailure(res, err);
   }
 });
 
@@ -393,7 +410,53 @@ router.get("/export", async (req, res) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.send(toCsv(EXPORT_HEADER, rows));
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    sendFailure(res, err);
+  }
+});
+
+/* ────────────────────────────────────────────────────────────────────────────
+   GET /reports/integrity : consistency check (NFSR-REP-004), Super Admin only
+   Lists missing or orphaned attachment files and records that disagree with
+   themselves. Read-only. The same check runs from the command line:
+   npm run check:reports
+   ──────────────────────────────────────────────────────────────────────────── */
+router.get("/integrity", requireSuperAdmin, async (req, res) => {
+  try {
+    res.json(await checkReportIntegrity({ Report, Client, uploadDir: UPLOAD_DIR }));
+  } catch (err) {
+    sendFailure(res, err);
+  }
+});
+
+/* ────────────────────────────────────────────────────────────────────────────
+   GET /reports/audit?entityId=&action=&limit= : audit trail (NFSR-REP-009)
+   Super Admin only. This is the only way to read the history of a report that
+   has been permanently deleted. Records are append-only.
+   ──────────────────────────────────────────────────────────────────────────── */
+const auditEntry = (a) => ({
+  id: a._id, action: a.action, entityId: a.entityId, createdAt: a.createdAt,
+  actor: a.actor ? { id: a.actor._id, firstName: a.actor.firstName, surname: a.actor.surname } : null, // null = the system
+  details: a.details ?? {},
+});
+
+router.get("/audit", requireSuperAdmin, async (req, res) => {
+  try {
+    const { entityId, action, limit } = req.query;
+    for (const [name, value] of Object.entries({ entityId, action, limit })) {
+      if (value !== undefined && typeof value !== "string") return res.status(400).json({ message: `${name} must be text.` });
+    }
+    if (entityId !== undefined && !isObjectId(entityId)) return res.status(400).json({ message: "Invalid report id." });
+    if (action !== undefined && !/^[a-z_.]{1,60}$/.test(action)) return res.status(400).json({ message: "Invalid action." });
+    const size = limit === undefined ? 100 : Number(limit);
+    if (!Number.isInteger(size) || size < 1 || size > 500) return res.status(400).json({ message: "Limit must be between 1 and 500." });
+
+    const filter = {};
+    if (entityId) filter.entityId = entityId;
+    if (action) filter.action = action;
+    const rows = await AuditLog.find(filter).sort({ createdAt: -1, _id: -1 }).limit(size).populate("actor", "firstName surname");
+    res.json(rows.map(auditEntry));
+  } catch (err) {
+    sendFailure(res, err);
   }
 });
 
@@ -498,7 +561,11 @@ router.post("/", requireReportSubmission, precheckRequestSize, handleUpload, asy
     await notifySubmitted(populated); // after commit: one notification per eligible reviewer
     res.status(201).json(present(populated, req));
   } catch (err) {
-    await reject(500, err.message);
+    // Storage or database trouble: nothing was saved, the files already moved are
+    // removed by reject(), and the user is told so in plain words (NFSR-REP-006).
+    console.error("[reports POST /]", err);
+    const failure = describeFailure(err);
+    await reject(failure.status, failure.message);
   }
 });
 
@@ -570,7 +637,7 @@ router.patch("/:id", requireReportSubmission, async (req, res) => {
     });
     res.json(present(await populateReport(Report.findById(updated._id)), req));
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    sendFailure(res, err);
   }
 });
 
@@ -604,7 +671,7 @@ router.patch("/:id/withdraw", requireReportSubmission, async (req, res) => {
     await notifyWithdrawn(populated);
     res.json(present(populated, req));
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    sendFailure(res, err);
   }
 });
 
@@ -680,7 +747,7 @@ router.post("/:id/resubmit", requireReportSubmission, async (req, res) => {
   } catch (err) {
     await removeFiles(copied);
     if (err?.code === 11000) return res.status(409).json({ message: "This report has already been resubmitted." });
-    res.status(500).json({ message: err.message });
+    sendFailure(res, err);
   }
 });
 
@@ -758,7 +825,7 @@ const review = async (req, res, decision) => {
     await notifyReviewed(populated, decision === "rejected" ? "rejected" : "approved", reason);
     res.json(present(populated, req));
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    sendFailure(res, err);
   }
 };
 
@@ -787,7 +854,25 @@ router.get("/:id", async (req, res) => {
     if (!report) return res.status(404).json({ message: "Report not found." });
     res.json(present(report, req));
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    sendFailure(res, err);
+  }
+});
+
+/* ────────────────────────────────────────────────────────────────────────────
+   GET /reports/:id/history : who did what to this report (NFSR-REP-009)
+   Same scope as the report itself, so staff see the history of their own
+   reports (initiator, reviewer, corrections, withdrawal) and nobody sees another
+   person's. Read-only: audit records cannot be edited.
+   ──────────────────────────────────────────────────────────────────────────── */
+router.get("/:id/history", async (req, res) => {
+  try {
+    if (!isObjectId(req.params.id)) return res.status(400).json({ message: "Invalid report id." });
+    const visible = await Report.exists({ _id: req.params.id, ...scopeFilter(req) });
+    if (!visible) return res.status(404).json({ message: "Report not found." });
+    const rows = await AuditLog.find({ entityId: req.params.id }).sort({ createdAt: 1, _id: 1 }).populate("actor", "firstName surname");
+    res.json(rows.map(auditEntry));
+  } catch (err) {
+    sendFailure(res, err);
   }
 });
 
@@ -821,7 +906,7 @@ router.get("/:id/files/:storedName", async (req, res) => {
     res.type(meta.mimetype || "application/octet-stream");
     res.download(filePath, meta.name || storedName);
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    sendFailure(res, err);
   }
 });
 
@@ -861,7 +946,7 @@ router.patch("/:id/archive", requireSuperAdmin, async (req, res) => {
     await audit("report.archive", req, updated._id, { automatic: false });
     await respond(req, res, updated._id);
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    sendFailure(res, err);
   }
 });
 
@@ -884,7 +969,7 @@ router.patch("/:id/legal-hold", requireSuperAdmin, async (req, res) => {
     await audit(req.body.active ? "report.legalhold.set" : "report.legalhold.release", req, report._id, { reason });
     await respond(req, res, report._id);
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    sendFailure(res, err);
   }
 });
 
@@ -906,7 +991,7 @@ router.patch("/:id/retention-class", requireSuperAdmin, async (req, res) => {
     await audit("report.retention.class", req, report._id, { from: previous, to: value });
     await respond(req, res, report._id);
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    sendFailure(res, err);
   }
 });
 
@@ -933,7 +1018,7 @@ router.post("/:id/deletion-request", requireSuperAdmin, async (req, res) => {
     await audit("report.delete.request", req, updated._id, { reason: checked.value });
     await respond(req, res, updated._id, 201);
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    sendFailure(res, err);
   }
 });
 
@@ -976,10 +1061,21 @@ router.post("/:id/deletion-approve", requireSuperAdmin, async (req, res) => {
       await Report.updateOne({ _id: claimed._id }, { $set: { deletion: claimed.deletion } });
       throw err;
     }
-    await removeFiles(files.map((f) => path.join(UPLOAD_DIR, path.basename(f.storedName))));
+    const notRemoved = await removeFiles(files.map((f) => path.join(UPLOAD_DIR, path.basename(f.storedName))));
+    if (notRemoved.length) {
+      // The record is gone but some files are still on disk: say so, and keep a
+      // record of exactly which ones need manual clean-up (NFSR-REP-004).
+      await audit("report.delete.files_failed", req, claimed._id, { files: notRemoved })
+        .catch((e) => console.error("[reports audit]", e));
+      return res.status(200).json({
+        partial: true,
+        filesNotRemoved: notRemoved.map((f) => f.file),
+        message: `The report was permanently deleted, but ${notRemoved.length} of its ${files.length} file(s) could not be removed and need manual clean-up. The audit history is kept.`,
+      });
+    }
     res.json({ message: "Report and its files were permanently deleted. The audit history is kept." });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    sendFailure(res, err);
   }
 });
 
@@ -993,7 +1089,7 @@ router.post("/:id/deletion-cancel", requireSuperAdmin, async (req, res) => {
     await audit("report.delete.cancel", req, report._id);
     await respond(req, res, report._id);
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    sendFailure(res, err);
   }
 });
 

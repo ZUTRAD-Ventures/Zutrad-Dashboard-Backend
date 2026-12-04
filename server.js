@@ -12,6 +12,8 @@ import calendarRoutes from "./routes/calendar.js";
 import scheduleRoutes from "./routes/schedule.js";
 import { startScheduleJobs } from "./jobs/scheduleJobs.js";
 import { startEndOfDayAlerts } from "./jobs/endOfDayAlerts.js";
+import { startReportArchiver } from "./jobs/archiveReports.js";
+import { corsOptions, httpsRequired, requireHttps, securityHeaders, trustProxySetting } from "./utils/security.js";
 import { loadCalendar } from "./utils/businessCalendar.js";
 import BusinessCalendar from "./models/BusinessCalendar.js";
 import ScheduleExportLog from "./models/ScheduleExportLog.js";
@@ -45,9 +47,22 @@ connectDB()
   .then(() => {
     startScheduleJobs(); // every minute: overdue reminders + notification retries; archive at least hourly
     startEndOfDayAlerts(); // 16:30 / 17:00 style alerts (every minute, deduplicated)
+    startReportArchiver(); // archives Approved / Rejected / Withdrawn reports after 90 days (was never started before)
   });
 const app = express();
-app.use(cors());
+app.disable("x-powered-by");
+// Behind a TLS-terminating proxy (nginx, a load balancer, Render, ...) set
+// TRUST_PROXY=1 so req.secure reflects the visitor's real connection.
+app.set("trust proxy", trustProxySetting());
+// NFSR-REP-003: plain-HTTP calls are refused in production, and every response
+// carries no-store / nosniff style headers.
+const enforceHttps = httpsRequired();
+app.use(requireHttps(enforceHttps));
+app.use(securityHeaders);
+if (process.env.NODE_ENV === "production" && !process.env.CORS_ORIGINS) {
+  console.warn("[security] CORS_ORIGINS is not set: any website can call this API from a browser. Set it to your front-end address.");
+}
+app.use(cors(corsOptions()));
 // 1mb so a 500-row store import fits in one request
 app.use(express.json({ limit: "1mb" }));
 app.use("/auth", authRoutes);
