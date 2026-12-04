@@ -40,17 +40,20 @@ export const runEndOfDayAlerts = async (now = new Date()) => {
   const due = await Schedule.find({
     status: "pending",
     dueDate: { $gte: new Date(`${dateKey}T00:00:00.000Z`), $lte: new Date(`${dateKey}T23:59:59.999Z`) },
-  }).select("title assignedTo awaitingApproval submission").populate("assignedTo", "firstName surname");
+  }).select("title assignedTo awaitingApproval submission deadlineAt").populate("assignedTo", "firstName surname");
   if (!due.length) return { phase, sent: 0 };
 
   let sent = 0;
   const waiting = (t) => t.awaitingApproval && t.submission;
+  // NFSR-SCH-007: one alert per task + deadline version + day (+ recipient, via the
+  // notification's unique index).
+  const keyOf = (t) => `${t._id}:${t.deadlineAt ? new Date(t.deadlineAt).getTime() : 0}:${dateKey}`;
 
   // 30 minutes before the end: remind the assignee. Tasks already submitted for
   // approval are skipped, the assignee has done their part.
   for (const t of due.filter((x) => !waiting(x))) {
     await notify([t.assignedTo._id], {
-      event: "eod_reminder", dedupeKey: `${t._id}:${dateKey}`, scheduleId: t._id,
+      event: "eod_reminder", dedupeKey: keyOf(t), scheduleId: t._id,
       title: "Task due today", message: `"${t.title}" is due today and is still Pending. Please finish or submit it before the end of the working day.`,
     });
     sent += 1;
@@ -63,7 +66,7 @@ export const runEndOfDayAlerts = async (now = new Date()) => {
 
     for (const t of due.filter((x) => !waiting(x))) {
       await notify(adminIds, {
-        event: "eod_alert", dedupeKey: `${t._id}:${dateKey}`, scheduleId: t._id,
+        event: "eod_alert", dedupeKey: keyOf(t), scheduleId: t._id,
         title: "Task still pending at end of day",
         message: `"${t.title}" (${nameOf(t.assignedTo)}) was due today and is still Pending.`,
       });
@@ -73,7 +76,7 @@ export const runEndOfDayAlerts = async (now = new Date()) => {
       // Eligible reviewers: Super Admins, but never the assignee or whoever submitted it.
       const reviewers = superIds.filter((id) => id !== String(t.submission.by) && id !== String(t.assignedTo?._id ?? t.assignedTo));
       await notify(reviewers, {
-        event: "eod_review", dedupeKey: `${t._id}:${dateKey}`, scheduleId: t._id,
+        event: "eod_review", dedupeKey: keyOf(t), scheduleId: t._id,
         title: "Completion waiting for your approval",
         message: `"${t.title}" was due today and its completion is waiting for approval.`,
       });

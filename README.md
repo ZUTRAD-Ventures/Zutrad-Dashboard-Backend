@@ -155,3 +155,10 @@ After deploying, run `npm run migrate:reports` once to backfill `closedAt` and t
 - Approve and reject must send the `version` the reviewer read; a stale version is refused.
 - Duplicate Invoice / PO / Waybill numbers for the same client return `409` with `code: "DUPLICATE_REFERENCE"`. Repeat the request with `confirmDuplicates: true` to save anyway.
 - Stored notifications (shared inbox, `GET /schedules/notifications`): `report_submitted` to each eligible Super Admin except the submitter, `report_approved` / `report_rejected` to the submitter, `report_withdrawn` to reviewers. They are written only after the change is saved.
+
+## Schedule: non-functional requirements (NFSR-SCH-001 to 011)
+
+See `docs/NFSR-SCH-traceability.md` for what was built for each requirement and which test proves it.
+Run the Schedule tests with `npm run test:schedule` (set `MONGO_TEST_URI`; use a replica-set URI to test the real transaction path).
+Production MongoDB should be a replica set (Atlas qualifies) so Schedule saves are true transactions.
+
