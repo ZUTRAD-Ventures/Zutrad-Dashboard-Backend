@@ -9,7 +9,9 @@
     "test": "node --test tests/*.test.js",
     "migrate:reports": "node scripts/migrate-report-requirements.js",
     "check:reports": "node scripts/check-report-integrity.js",
-    "benchmark:reports": "node scripts/benchmark-reports.js"
+    "benchmark:reports": "node scripts/benchmark-reports.js",
+    "test:schedule:unit": "node --test tests/schedule-nfsr.unit.test.js",
+    "test:schedule": "node tests/schedule-fsr.integration.mjs && node tests/schedule-merged.integration.mjs && node tests/schedule-nfsr-reliability.integration.mjs && node tests/schedule-nfsr-security-audit.integration.mjs && node tests/schedule-nfsr-performance.integration.mjs && npm run test:schedule:unit"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",

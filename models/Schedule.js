@@ -146,6 +146,12 @@ ScheduleSchema.index({ assignedTo: 1 });
 ScheduleSchema.index({ importBatchId: 1 }, { sparse: true });
 ScheduleSchema.index({ status: 1, assignedTo: 1, dueDate: 1 });
 ScheduleSchema.index({ replacesSchedule: 1 });
+// NFSR-SCH-003: the Schedule page lists "every Pending task + recent closed ones" in
+// due-date order; NFSR-SCH-007: the per-minute reminder scan finds overdue Pending
+// tasks by deadline; NFSR-SCH-006: exports filter and sort by due date.
+ScheduleSchema.index({ dueDate: 1, createdAt: 1, _id: 1 });
+ScheduleSchema.index({ status: 1, awaitingApproval: 1, deadlineAt: 1 });
+ScheduleSchema.index({ assignedTo: 1, dueDate: 1, createdAt: 1 });
 
 // ── FSR-SCH-015: terminal records are protected in the data layer ─────────────
 // The routes never reopen, edit or delete a Completed/Cancelled task, and these
