@@ -70,13 +70,14 @@ const audits = [];
 AuditLog.create = async (doc) => { audits.push(doc); return doc; };
 Client.find = () => ({ select: () => ({ lean: async () => [] }) });
 User.find = () => ({ select: () => ({ lean: async () => [] }) });
-User.findById = (id) => ({ select: async () => users[id] ?? null });
+// verifyToken / loadActiveUser read the account with .select(...).lean(), so the stub must support the whole chain.
+User.findById = (id) => { const row = users[id] ?? null; const q = { select: () => q, lean: () => q, then: (a, b) => Promise.resolve(row).then(a, b) }; return q; };
 let stored;
 const thenable = (value) => { const q = { select: () => q, populate: () => q, then: (a, b) => Promise.resolve(value).then(a, b) }; return q; };
 Report.findById = () => thenable(stored);
 let lastFilter;
 let findResult = [];
-Report.find = (f) => { lastFilter = f; const q = { sort: () => q, populate: () => q, select: () => q, lean: () => q, then: (a, b) => Promise.resolve(findResult).then(a, b) }; return q; };
+Report.find = (f) => { lastFilter = f; const q = { sort: () => q, skip: () => q, limit: () => q, populate: () => q, select: () => q, lean: () => q, then: (a, b) => Promise.resolve(findResult).then(a, b) }; return q; };
 Report.countDocuments = async () => 0;
 
 const app = express(); app.use(express.json()); app.use("/reports", reportRoutes);

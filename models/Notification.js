@@ -11,6 +11,8 @@ const NotificationSchema = new mongoose.Schema(
     event: { type: String, required: true },
     dedupeKey: { type: String, required: true },
     schedule: { type: mongoose.Schema.Types.ObjectId, ref: "Schedule", default: null },
+    // Report notifications (FSR-REP-014) point at the report instead.
+    report: { type: mongoose.Schema.Types.ObjectId, ref: "Report", default: null },
     title: { type: String, required: true },
     message: { type: String, required: true },
     // Front-end path to the task. Opening it still goes through the normal

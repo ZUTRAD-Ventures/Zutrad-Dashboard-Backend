@@ -76,6 +76,26 @@ export const validateReason = (raw, label = "A reason") => {
   return { value };
 };
 
+// ?page= and ?limit= for the history list (NFSR-REP-005). A page is at most
+// MAX_PAGE_SIZE reports, so the list stays fast with thousands of reports.
+// Kept separate from parseListQuery so that function's result does not change.
+export const DEFAULT_PAGE_SIZE = 100;
+export const MAX_PAGE_SIZE = 200;
+export const parsePaging = (query = {}) => {
+  const whole = (raw, fallback, min, max, label) => {
+    if (raw === undefined) return { value: fallback };
+    if (typeof raw !== "string" || !/^\d{1,7}$/.test(raw)) return { error: `${label} must be a whole number.` };
+    const n = Number(raw);
+    if (n < min || n > max) return { error: `${label} must be between ${min} and ${max}.` };
+    return { value: n };
+  };
+  const limit = whole(query.limit, DEFAULT_PAGE_SIZE, 1, MAX_PAGE_SIZE, "Limit");
+  if (limit.error) return { error: limit.error };
+  const page = whole(query.page, 1, 1, 1000000, "Page");
+  if (page.error) return { error: page.error };
+  return { limit: limit.value, page: page.value };
+};
+
 export const STATUS_FILTERS = ["all", "pending", "approved", "rejected", "withdrawn", "archived"];
 export const SEARCH_MAX_LENGTH = 100;
 

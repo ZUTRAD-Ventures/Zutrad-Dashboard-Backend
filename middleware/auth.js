@@ -14,10 +14,9 @@ const extractToken = (req) => {
     if (typeof value === "string" && value.trim()) return value.trim();
   }
 
-  if (typeof req.query?.token === "string" && req.query.token.trim()) {
-    return req.query.token.trim();
-  }
-
+  // The token is deliberately NOT read from the query string (?token=...): URLs
+  // are written to server and proxy logs and to browser history, which would
+  // put a session credential in the logs (NFSR-REP-003). Use a header.
   return null;
 };
 
