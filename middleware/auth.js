@@ -41,8 +41,9 @@ export const verifyToken = async (req, res, next) => {
     return res.status(401).json({ message: "Invalid or expired token." });
   }
 
+  let account;
   try {
-    const account = await User.findById(payload.id).select("isActive").lean();
+    account = await User.findById(payload.id).select("isActive role permissions").lean();
     if (!account) return res.status(401).json({ message: "This account no longer exists." });
     if (account.isActive === false) {
       return res.status(403).json({ message: DEACTIVATED_MESSAGE, code: ACCOUNT_DEACTIVATED });
@@ -52,9 +53,14 @@ export const verifyToken = async (req, res, next) => {
     return res.status(500).json({ message: "Server error." });
   }
 
+  // Use the CURRENT role and permissions from the database, not the ones baked
+  // into the token at login, so a change by an admin takes effect immediately
+  // instead of only after the user logs out and back in.
   req.userId = payload.id;
-  req.userRole = payload.role;
-  req.userPermissions = Array.isArray(payload.permissions) ? payload.permissions : [];
+  req.userRole = account.role ?? payload.role;
+  req.userPermissions = Array.isArray(account.permissions)
+    ? account.permissions
+    : Array.isArray(payload.permissions) ? payload.permissions : [];
   next();
 };
 

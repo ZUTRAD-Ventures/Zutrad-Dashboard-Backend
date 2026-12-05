@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { refNumberPlugin } from "../utils/refNumber.js";
 
 const maintenanceLogSchema = new mongoose.Schema(
   {
@@ -17,6 +18,9 @@ const maintenanceLogSchema = new mongoose.Schema(
   },
   { timestamps: true }
 );
+
+// Short reference number (MT-0001).
+maintenanceLogSchema.plugin(refNumberPlugin, { name: "maintenance", prefix: "MT" });
 
 const MaintenanceLog = mongoose.models.MaintenanceLog || mongoose.model("MaintenanceLog", maintenanceLogSchema);
 

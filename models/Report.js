@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { refNumberPlugin } from "../utils/refNumber.js";
 
 // One entry per review decision. A review belongs to the report `version` it
 // was made on; correcting the report bumps `version` and marks earlier
@@ -112,6 +113,9 @@ const reportSchema = new mongoose.Schema(
   },
   { timestamps: true } // createdAt / updatedAt are set automatically
 );
+
+// Short, human-friendly number (RP-0001) shown in the UI instead of the long Mongo _id.
+reportSchema.plugin(refNumberPlugin, { name: "report", prefix: "RP" });
 
 reportSchema.index({ user: 1, archived: 1, status: 1, createdAt: -1 });
 reportSchema.index({ archived: 1, status: 1, closedAt: 1 });

@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { refNumberPlugin } from "../utils/refNumber.js";
 
 // Machine names exactly as the frontend shows them, plus older names the app
 // also knows about. Any casing is accepted when saving ("MACSA ID" and
@@ -38,5 +39,8 @@ const storeItemSchema = new mongoose.Schema(
   },
   { timestamps: true, toJSON: { getters: true } }
 );
+
+// Short reference number (ST-0001). The serialNumber stays the part's own S/N.
+storeItemSchema.plugin(refNumberPlugin, { name: "store", prefix: "ST" });
 
 export default mongoose.model("StoreItem", storeItemSchema);

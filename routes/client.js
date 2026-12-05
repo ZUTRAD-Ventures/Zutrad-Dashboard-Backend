@@ -361,7 +361,7 @@ router.post("/bulk", verifyToken, requireAdmin, async (req, res) => {
 });
 
 // POST /clients/:id/machines -add a machine to a client
-router.post("/:id/machines", verifyToken, async (req, res) => {
+router.post("/:id/machines", verifyToken, requireMachineEditor, async (req, res) => {
   try {
     const client = await resolveClientDocument(req.params.id);
     if (!client) return res.status(404).json({ message: "Client not found" });

@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { refNumberPlugin } from "../utils/refNumber.js";
 
 // ── attachment sub-schema ─────────────────────────────────────────────────────
 // name:       original filename shown to the user (e.g. "invoice.pdf")
@@ -51,5 +52,8 @@ const SupplySchema = new mongoose.Schema(
   },
   { timestamps: true }
 );
+
+// Short reference number (SP-0001) shown in the UI instead of the long Mongo _id.
+SupplySchema.plugin(refNumberPlugin, { name: "supply", prefix: "SP" });
 
 export default mongoose.model("Supply", SupplySchema);
