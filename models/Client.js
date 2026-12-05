@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { refNumberPlugin } from "../utils/refNumber.js";
 import { MACHINE_TYPES, canonicalMachine } from "./StoreItem.js";
 
 const MachineSchema = new mongoose.Schema({
@@ -31,6 +32,9 @@ const ClientSchema = new mongoose.Schema(
   },
   { timestamps: true, toJSON: { getters: true } }
 );
+
+// Short, human-friendly number (CL-0001) shown in the UI instead of the long Mongo _id.
+ClientSchema.plugin(refNumberPlugin, { name: "client", prefix: "CL" });
 
 const Client = mongoose.models.Client || mongoose.model("Client", ClientSchema);
 export default Client;

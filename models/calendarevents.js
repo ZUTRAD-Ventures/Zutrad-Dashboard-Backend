@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { refNumberPlugin } from "../utils/refNumber.js";
 
 // ── CalendarEvent ─────────────────────────────────────────────────────────
 // Stores custom calendar entries created from the Calendar page. Maintenance
@@ -42,5 +43,8 @@ calendarEventSchema.methods.toEventObject = function () {
     extendedProps: { source: "custom", status: "custom" },
   };
 };
+
+// Short reference number (CE-0001).
+calendarEventSchema.plugin(refNumberPlugin, { name: "calendar", prefix: "CE" });
 
 export default mongoose.model("CalendarEvent", calendarEventSchema);

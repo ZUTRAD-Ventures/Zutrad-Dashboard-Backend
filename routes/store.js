@@ -177,7 +177,7 @@ router.post("/bulk", verifyToken, requireSuperAdmin, async (req, res) => {
 // ── PATCH /store/:id/quantity -adjust quantity up/down ─────────────────
 // Body: { delta: number }. Quantity is clamped at 0.
 // Superadmin-only for manual adjustments.
-router.patch("/:id/quantity", verifyToken, requireSuperAdmin, async (req, res) => {
+router.patch("/:id/quantity", verifyToken, requirePermission("store"), async (req, res) => {
   try {
     const { delta } = req.body;
     if (typeof delta !== "number") {

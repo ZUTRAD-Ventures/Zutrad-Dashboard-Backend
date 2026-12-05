@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { refNumberPlugin } from "../utils/refNumber.js";
 
 // ── Schedule ──────────────────────────────────────────────────────────────────
 // Tasks an administrator hands to a team member. There is deliberately no edit
@@ -224,5 +225,8 @@ ScheduleSchema.pre("save", function () {
   if (changed.length) throw new TerminalRecordError(REOPEN_MSG);
 });
 ScheduleSchema.index({ status: 1, cancelledAt: 1 });
+
+// Short reference number (SC-0001).
+ScheduleSchema.plugin(refNumberPlugin, { name: "schedule", prefix: "SC" });
 
 export default mongoose.model("Schedule", ScheduleSchema);

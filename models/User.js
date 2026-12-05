@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { refNumberPlugin } from "../utils/refNumber.js";
 
 const UserSchema = new mongoose.Schema({
   firstName:    { type: String, required: true, trim: true },
@@ -39,5 +40,8 @@ UserSchema.methods.toSafeObject = function () {
   const { passwordHash, __v, ...safe } = this.toObject();
   return safe; // includes isApproved, isFirstLogin, role, permissions, settings, etc.
 };
+
+// Short reference number (US-0001) shown in the Users table.
+UserSchema.plugin(refNumberPlugin, { name: "user", prefix: "US" });
 
 export default mongoose.model("User", UserSchema);
