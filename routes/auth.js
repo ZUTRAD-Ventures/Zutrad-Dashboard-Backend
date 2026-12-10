@@ -405,9 +405,9 @@ router.patch("/users/:id/permissions", verifyToken, requireAdmin, async (req, re
 
     // FSR-SCH-024 / 025: Schedule import and export permissions ("schedule:...")
     // are special grants that only a Super Admin may add or remove.
-    const scheduleGrants = (list) => (list || []).filter((p) => p.startsWith("schedule:") || p === "reportExport").sort().join("|");
+    const scheduleGrants = (list) => (list || []).filter((p) => p.startsWith("schedule:") || p.startsWith("supply:") || p === "reportExport").sort().join("|");
     if (scheduleGrants(target.permissions) !== scheduleGrants(permissions) && req.userRole !== "superadmin") {
-      return res.status(403).json({ message: "Only a Super Admin can grant or remove Schedule import/export and Report export permission." });
+      return res.status(403).json({ message: "Only a Super Admin can grant or remove Schedule, Supply and Report special permissions." });
     }
 
     const user = await User.findByIdAndUpdate(

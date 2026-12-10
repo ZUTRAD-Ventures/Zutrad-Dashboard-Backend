@@ -10,6 +10,7 @@ import reportRoutes from "./routes/report.js";
 import supplyRoutes from "./routes/supply.js";
 import calendarRoutes from "./routes/calendar.js";
 import scheduleRoutes from "./routes/schedule.js";
+import { startSupplyJobs } from "./jobs/supplyJobs.js";
 import { startScheduleJobs } from "./jobs/scheduleJobs.js";
 import { startEndOfDayAlerts } from "./jobs/endOfDayAlerts.js";
 import { startReportArchiver } from "./jobs/archiveReports.js";
@@ -25,11 +26,24 @@ import Notification from "./models/Notification.js";
 import ScheduleAudit from "./models/ScheduleAudit.js";
 import PendingNotification from "./models/PendingNotification.js";
 import mongoose from "mongoose";
+import Supply from "./models/Supply.js";
+import SupplyLedger from "./models/SupplyLedger.js";
+import SupplyApproval from "./models/SupplyApproval.js";
+import Obligation from "./models/Obligation.js";
+import StockMovement from "./models/StockMovement.js";
+import AccountingPeriod from "./models/AccountingPeriod.js";
+import "./services/supply/index.js"; // registers every kind of Supply request
 dotenv.config();
 // Make sure the collections and indexes exist up front: MongoDB transactions
 // (used for atomic corrections and imports) cannot create collections on older servers.
 const SCHEDULE_MODELS = [ScheduleHistory, ScheduleCorrection, ScheduleCancellation, ScheduleSettings, Notification, BusinessCalendar, ScheduleExportLog, ScheduleAudit, PendingNotification];
+// Supply posts inside transactions and relies on unique indexes (one movement per line,
+// one obligation per line, one live request per receipt): they must exist before the first request.
+import MachineAssignment from "./models/MachineAssignment.js";
+import SupplyReminderSettings from "./models/SupplyReminderSettings.js";
+const SUPPLY_MODELS = [SupplyReminderSettings, MachineAssignment, Supply, SupplyLedger, SupplyApproval, Obligation, StockMovement, AccountingPeriod];
 connectDB()
+  .then(() => Promise.all(SUPPLY_MODELS.map((m) => m.createCollection().catch(() => {}).then(() => m.init().catch((e) => console.error("[supply indexes]", e.message))))))
   .then(() =>
     Promise.all(SCHEDULE_MODELS.map((m) => m.createCollection().catch(() => {}).then(() => m.syncIndexes().catch((e) => console.error("[indexes]", e.message)))))
   )
@@ -45,6 +59,7 @@ connectDB()
   })
   .then(loadCalendar) // the shared business calendar (timezone, working days, holidays)
   .then(() => {
+    startSupplyJobs();
     startScheduleJobs(); // every minute: overdue reminders + notification retries; archive at least hourly
     startEndOfDayAlerts(); // 16:30 / 17:00 style alerts (every minute, deduplicated)
     startReportArchiver(); // archives Approved / Rejected / Withdrawn reports after 90 days (was never started before)

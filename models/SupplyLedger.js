@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import immutableRecords from "../utils/immutableRecords.js";
 
 // ── SupplyLedger ──────────────────────────────────────────────────────────────
 // An append-only record of stock that was taken from one client's holding and
@@ -14,6 +15,8 @@ import mongoose from "mongoose";
 const SupplyLedgerSchema = new mongoose.Schema(
   {
     // the client who is OWED (the one the stock was taken FROM)
+    machineAssignment: { type: mongoose.Schema.Types.ObjectId, ref: "MachineAssignment", default: null },
+    sourceMachineSerial: { type: String, default: "" },
     client: { type: mongoose.Schema.Types.ObjectId, ref: "Client", required: true },
     // the store item's serial number, trimmed + uppercased
     serialNumber: {
@@ -24,9 +27,21 @@ const SupplyLedgerSchema = new mongoose.Schema(
     },
     goodsSupplied: { type: String, trim: true, default: "" },
     qtyChange: { type: Number, required: true },
-    type: { type: String, enum: ["borrowed_out", "settled", "reversed"], required: true },
+    // borrowed_out / settled / reversed (borrow undone) as before; settlement_reversed
+    // puts a reversed repayment back on the debt (FSR-SUP-017).
+    type: { type: String, enum: ["borrowed_out", "settled", "reversed", "settlement_reversed", "write_off"], required: true },
     relatedSupply: { type: mongoose.Schema.Types.ObjectId, ref: "Supply", default: null },
-    note: { type: String, trim: true, maxlength: 300, default: "" },
+    relatedLine: { type: mongoose.Schema.Types.ObjectId, default: null }, // the supply line a borrow came from
+    note: { type: String, trim: true, maxlength: 500, default: "" },
+    // Added with the approval workflow. Older rows have none of these.
+    obligation: { type: mongoose.Schema.Types.ObjectId, ref: "Obligation", default: null },
+    approval: { type: mongoose.Schema.Types.ObjectId, ref: "SupplyApproval", default: null },
+    reverses: { type: mongoose.Schema.Types.ObjectId, ref: "SupplyLedger", default: undefined }, // set on settlement_reversed
+    writeOff: { type: mongoose.Schema.Types.Mixed, default: undefined },
+    receiptRef: { type: String, trim: true, default: "" },
+    sourceKind: { type: String, default: "" },        // external_receipt | general_stock | borrower_stock
+    movements: { type: [mongoose.Schema.Types.ObjectId], default: [] }, // StockMovement ids
+
     createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
   },
   // only createdAt: rows are never edited, so there is no updatedAt
@@ -35,5 +50,9 @@ const SupplyLedgerSchema = new mongoose.Schema(
 
 SupplyLedgerSchema.index({ client: 1, serialNumber: 1 });
 SupplyLedgerSchema.index({ relatedSupply: 1 });
+SupplyLedgerSchema.index({ obligation: 1, type: 1 });
+SupplyLedgerSchema.index({ reverses: 1 }, { unique: true, sparse: true }); // a settlement can be reversed once
+
+SupplyLedgerSchema.plugin(immutableRecords, {name: "Supply ledger"});
 
 export default mongoose.model("SupplyLedger", SupplyLedgerSchema);
