@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import { refNumberPlugin } from "../utils/refNumber.js";
+import { ITEM_TYPES, DEFAULT_ITEM_TYPE, itemTypeKeys } from "./itemTypes.js";
 
 // Machine names exactly as the frontend shows them, plus older names the app
 // also knows about. Any casing is accepted when saving ("MACSA ID" and
@@ -25,6 +26,7 @@ const storeItemSchema = new mongoose.Schema(
       trim: true,
       set: (v) => (typeof v === "string" ? v.trim().toUpperCase() : v),
     },
+    itemType: { type: String, enum: itemTypeKeys, default: DEFAULT_ITEM_TYPE },
     machinePart: { type: String, required: true, trim: true },
     machine: {
       type: String,
@@ -39,6 +41,11 @@ const storeItemSchema = new mongoose.Schema(
   },
   { timestamps: true, toJSON: { getters: true } }
 );
+
+// Consumables never carry a part number (FSR-SUP-035).
+storeItemSchema.pre("validate", function clearPartNumber() {
+  if (ITEM_TYPES[this.itemType]?.hasPartNumber === false) this.partNumber = "";
+});
 
 // Short reference number (ST-0001). The serialNumber stays the part's own S/N.
 storeItemSchema.plugin(refNumberPlugin, { name: "store", prefix: "ST" });

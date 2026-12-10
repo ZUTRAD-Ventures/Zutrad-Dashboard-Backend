@@ -1,6 +1,9 @@
+import MachineAssignment from "../models/MachineAssignment.js";
 import express from "express";
 import StoreItem, { MACHINE_TYPES, canonicalMachine } from "../models/StoreItem.js";
 import Client from "../models/Client.js";
+import { recordManualMovement } from "../services/supply/stock.js";
+import { ITEM_TYPES, itemTypeKeys, itemTypeOf, DEFAULT_ITEM_TYPE, lowStockThreshold } from "../models/itemTypes.js";
 import { exactCI, isObjectIdString } from "../utils/normalize.js";
 import { verifyToken, requirePermission, requireSuperAdmin } from "../middleware/auth.js";
 
@@ -30,7 +33,7 @@ const resolveClientId = async (input) => {
 router.get("/", verifyToken, async (req, res) => {
   try {
     const items = await populateClient(StoreItem.find().sort({ createdAt: -1 }));
-    res.json(items);
+    res.json(items.map(i=>({...i.toJSON(),lowStockThreshold:lowStockThreshold(i.itemType)})));
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -40,7 +43,7 @@ router.get("/", verifyToken, async (req, res) => {
 // Requires "store" permission (or superadmin).
 router.post("/", verifyToken, requirePermission("store"), async (req, res) => {
   try {
-    const { serialNumber, partNumber, machinePart, machine, quantity, clientId } = req.body;
+    const { serialNumber, partNumber, machinePart, machine, quantity, clientId, itemType } = req.body;
     if (!serialNumber || !machinePart || !machine || quantity === undefined) {
       return res.status(400).json({ message: "Serial number, description, machine and quantity are required." });
     }
@@ -56,12 +59,14 @@ router.post("/", verifyToken, requirePermission("store"), async (req, res) => {
     }
     const item = await StoreItem.create({
       serialNumber,
+      itemType: itemType || DEFAULT_ITEM_TYPE,
       partNumber: typeof partNumber === "string" ? partNumber : "",
       machinePart,
       machine,
       quantity: Number(quantity),
       client,
     });
+    await recordManualMovement({ itemId: item._id, serialNumber: item.serialNumber, delta: item.quantity, balanceAfter: item.quantity, userId: req.userId });
     res.status(201).json(await populateClient(StoreItem.findById(item._id)));
   } catch (err) {
     res.status(400).json({ message: err.message });
@@ -113,6 +118,9 @@ router.post("/bulk", verifyToken, requireSuperAdmin, async (req, res) => {
         return res.status(400).json({ message: `${label}: machine must be one of ${MACHINE_TYPES.join(", ")}.` });
       }
 
+      const itemType = String(it.itemType ?? "").trim().toLowerCase() || DEFAULT_ITEM_TYPE;
+      if (!itemTypeKeys.includes(itemType)) return res.status(400).json({ message: `${label}: item type must be one of ${itemTypeKeys.join(", ")}.` });
+
       const rawQty = it.quantity;
       const quantity = typeof rawQty === "number" || (typeof rawQty === "string" && rawQty.trim() !== "") ? Number(rawQty) : NaN;
       if (!Number.isFinite(quantity) || quantity < 0) {
@@ -139,7 +147,7 @@ router.post("/bulk", verifyToken, requireSuperAdmin, async (req, res) => {
         client = clientCache.get(cacheKey);
       }
 
-      rows.push({ serialNumber, partNumber, machinePart, machine, quantity, client });
+      rows.push({ serialNumber, itemType, partNumber, machinePart, machine, quantity, client });
     }
 
     // serial numbers must be unique across the whole store (case-insensitive)
@@ -157,6 +165,7 @@ router.post("/bulk", verifyToken, requireSuperAdmin, async (req, res) => {
     try {
       const created = await StoreItem.insertMany(rows, { ordered: true });
       await StoreItem.populate(created, { path: "client", select: "companyName" });
+      for (const c of created) await recordManualMovement({ itemId: c._id, serialNumber: c.serialNumber, delta: c.quantity, balanceAfter: c.quantity, userId: req.userId });
       res.status(201).json({ created });
     } catch (err) {
       // Lost a race with another save. Remove anything this request managed to
@@ -183,12 +192,19 @@ router.patch("/:id/quantity", verifyToken, requirePermission("store"), async (re
     if (typeof delta !== "number") {
       return res.status(400).json({ message: "delta must be a number." });
     }
-    const item = await StoreItem.findById(req.params.id);
-    if (!item) return res.status(404).json({ message: "Item not found." });
-    item.quantity = Math.max(0, item.quantity + delta);
-    await item.save();
-    await item.populate("client", "companyName");
-    res.json(item);
+    if (!Number.isFinite(delta)) return res.status(400).json({ message: "delta must be a finite number." });
+    // ONE conditional step in the database (was read, add, save): a Supply approval that lands at the
+    // same moment can no longer be overwritten by a stale copy. The result is clamped at 0 as before.
+    const before = await StoreItem.findOneAndUpdate(
+      { _id: req.params.id },
+      [{ $set: { quantity: { $max: [0, { $add: ["$quantity", delta] }] } } }],
+      { returnDocument: "before" }
+    );
+    if (!before) return res.status(404).json({ message: "Item not found." });
+    const balanceAfter = Math.max(0, before.quantity + delta);
+    await recordManualMovement({ itemId: before._id, serialNumber: before.serialNumber, delta: balanceAfter - before.quantity, balanceAfter, userId: req.userId });
+    const item = await StoreItem.findById(before._id).populate("client", "companyName");
+    res.json({...item.toJSON(),lowStockThreshold:lowStockThreshold(item.itemType)});
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -198,14 +214,27 @@ router.patch("/:id/quantity", verifyToken, requirePermission("store"), async (re
 // Requires "store" permission (or superadmin).
 router.put("/:id", verifyToken, requirePermission("store"), async (req, res) => {
   try {
+    // Query updates skip the model hook, so keep consumables free of part numbers here.
+    const current = await StoreItem.findById(req.params.id).select("itemType quantity").lean();
+    if (!current) return res.status(404).json({ message: "Item not found." });
+    const changes = { ...req.body };
+    if (await MachineAssignment.exists({ storeItem: req.params.id })) {
+      const protectedKeys = ["serialNumber", "partNumber", "machinePart", "itemType", "machine"];
+      const original = await StoreItem.findById(req.params.id).lean();
+      if (Object.keys(changes).some(k => k.startsWith("$")) || protectedKeys.some(k => k in changes && String(changes[k] ?? "") !== String(original[k] ?? ""))) return res.status(409).json({ message: "Assigned machine parts cannot have their identity changed." });
+    }
+    if (ITEM_TYPES[itemTypeOf(changes.itemType || current.itemType)]?.hasPartNumber === false) changes.partNumber = "";
+
     const item = await populateClient(
-      StoreItem.findByIdAndUpdate(req.params.id, req.body, {
+      StoreItem.findByIdAndUpdate(req.params.id, changes, {
         new: true,
         runValidators: true,
       })
     );
     if (!item) return res.status(404).json({ message: "Item not found." });
-    res.json(item);
+    const delta = item.quantity - (current.quantity ?? item.quantity);
+    await recordManualMovement({ itemId: item._id, serialNumber: item.serialNumber, delta, balanceAfter: item.quantity, userId: req.userId });
+    res.json({...item.toJSON(),lowStockThreshold:lowStockThreshold(item.itemType)});
   } catch (err) {
     res.status(400).json({ message: err.message });
   }
@@ -215,6 +244,7 @@ router.put("/:id", verifyToken, requirePermission("store"), async (req, res) => 
 // Superadmin-only.
 router.delete("/:id", verifyToken, requireSuperAdmin, async (req, res) => {
   try {
+    if (await MachineAssignment.exists({ storeItem: req.params.id })) return res.status(409).json({ message: "This item is referenced by installed machine stock. Resolve the assignment before deleting it." });
     const item = await StoreItem.findByIdAndDelete(req.params.id);
     if (!item) return res.status(404).json({ message: "Item not found." });
     res.json({ message: "Item deleted." });

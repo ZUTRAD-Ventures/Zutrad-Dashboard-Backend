@@ -28,6 +28,9 @@ const ClientSchema = new mongoose.Schema(
   {
     companyName: { type: String, required: true, trim: true },
     address: { type: String, trim: true },
+    // FSR-SUP-003: only an active client can receive a supply. Records created
+    // before this field existed count as active (the check is `!== false`).
+    isActive: { type: Boolean, default: true },
     machines: { type: [MachineSchema], default: [] },
   },
   { timestamps: true, toJSON: { getters: true } }

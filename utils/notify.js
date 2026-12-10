@@ -20,7 +20,7 @@ export const buildItems = (recipients, payload) => {
   const unique = [...new Set((recipients ?? []).filter(Boolean).map(String))];
   const { event, dedupeKey, scheduleId = null, link } = payload;
   return unique.map((recipient) => ({
-    recipient, event, dedupeKey: String(dedupeKey), schedule: scheduleId,
+    type: payload.type ?? "schedule", recipient, event, dedupeKey: String(dedupeKey), schedule: scheduleId,
     title: pick(payload.title, recipient), message: pick(payload.message, recipient),
     link: link ?? (scheduleId ? `/schedule?task=${scheduleId}` : "/schedule"),
     public: !!pick(payload.public, recipient),
@@ -35,7 +35,7 @@ export const opsFor = (items) =>
       filter: { recipient: it.recipient, event: it.event, dedupeKey: String(it.dedupeKey) },
       update: {
         $setOnInsert: {
-          type: "schedule", schedule: it.schedule ?? null, title: it.title, message: it.message,
+          type: it.type ?? "schedule", schedule: it.schedule ?? null, title: it.title, message: it.message,
           link: it.link || (it.schedule ? `/schedule?task=${it.schedule}` : "/schedule"),
           public: !!it.public, readAt: null,
         },
