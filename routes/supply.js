@@ -6,10 +6,16 @@ import { fileURLToPath } from "url";
 import mongoose from "mongoose";
 import Supply from "../models/Supply.js";
 import StoreItem from "../models/StoreItem.js";
+import StockAllocation from "../models/StockAllocation.js";
+import StockMovement from "../models/StockMovement.js";
+import { runAtomic } from "../utils/atomic.js";
 import Client from "../models/Client.js";
 import SupplyLedger from "../models/SupplyLedger.js";
 import { normalizeSerial, exactCI, isObjectIdString, withId } from "../utils/normalize.js";
 import { verifyToken, requirePermission, requireAdmin, requireSuperAdmin, requireAnyPermission } from "../middleware/auth.js";
+import { outstandingRows } from "../services/owed.js";
+import { reconcileLowStock } from "../services/lowStockService.js";
+import { assertOperable } from "../services/storeCore.js";
 
 const router = express.Router();
 
@@ -77,7 +83,8 @@ const populateSupply = (query) =>
     .populate("user",   "firstName surname")
     .populate("client", "companyName")
     .populate("takenFrom", "companyName")
-    .populate("storeItem", "machinePart serialNumber quantity");
+    .populate("storeItem", "machinePart serialNumber stockCode itemType")
+    .populate("storeAllocation", "ownerType ownerId quantity");
 
 // Plain object with `id` added next to `_id` on client / takenFrom (the table
 // reads both). takenFrom is null when stock did not come from another client.
@@ -129,7 +136,7 @@ const resolveClientReference = async (clientId) => {
 
   if (mongoose.Types.ObjectId.isValid(clientId)) {
     const client = await Client.findById(clientId);
-    if (client) return client._id;
+    if (client && client.isActive !== false) return client._id;
   }
 
   if (typeof clientId === "number" || /^\d+$/.test(String(clientId))) {
@@ -145,9 +152,9 @@ const resolveClientReference = async (clientId) => {
     companyName: { $regex: new RegExp(`^${String(clientId).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") },
   });
 
-  if (client) return client._id;
+  if (client && client.isActive !== false) return client._id;
 
-  throw new Error("Client not found.");
+  throw new Error("An active client was not found.");
 };
 
 // ── GET /supply -list all supply log entries, newest first ──────────────────
@@ -198,32 +205,8 @@ router.get("/files/:filename", verifyToken, requireAnyPermission(["store", "supp
 // (the Store page shows it too). Only groups below zero are returned.
 router.get("/owed", verifyToken, requireAnyPermission(["supply", "store"]), async (req, res) => {
   try {
-    const rows = await SupplyLedger.aggregate([
-      { $sort: { createdAt: 1 } }, // so $last is the most recent description
-      {
-        $group: {
-          _id: { client: "$client", serialNumber: "$serialNumber" },
-          total: { $sum: "$qtyChange" },
-          goodsSupplied: { $last: "$goodsSupplied" },
-          lastTakenAt: { $max: { $cond: [{ $eq: ["$type", "borrowed_out"] }, "$createdAt", null] } },
-        },
-      },
-      { $match: { total: { $lt: 0 } } },
-      {
-        $project: {
-          _id: 0,
-          client: "$_id.client",
-          serialNumber: "$_id.serialNumber",
-          goodsSupplied: 1,
-          lastTakenAt: 1,
-          owed: { $multiply: ["$total", -1] },
-        },
-      },
-      { $sort: { lastTakenAt: -1 } },
-    ]);
-    await Client.populate(rows, { path: "client", select: "companyName" });
-    // a client that was deleted can no longer be owed anything
-    res.json(rows.filter((r) => r.client).map((r) => ({ ...r, client: withId(r.client.toObject?.() ?? r.client) })));
+    // One shared read model (services/owed.js) so Store and Supply always agree (FSR-STO-024).
+    res.json(await outstandingRows());
   } catch (err) {
     console.error("[supply GET /owed]", err);
     res.status(500).json({ message: err.message });
@@ -283,15 +266,10 @@ router.post("/owed/repay", verifyToken, requireAdmin, async (req, res) => {
   }
 });
 
-// ── store stock helpers ───────────────────────────────────────────────────────
-const restoreStock = (id, qty) => StoreItem.findByIdAndUpdate(id, { $inc: { quantity: qty } });
-
-// ── POST /supply -log a new supply entry with optional file attachments ──────
-// Requires "supply" permission (or superadmin).
-// The part is found in the Store by serialNumber and its quantity is reduced by
-// the supplied amount. If takenFromClientId is sent, stock was taken from
-// another client: administrators only, and a "we owe them" ledger row is added.
-// Uses handleUpload (wraps multer) so any upload error returns JSON, not HTML.
+// ── POST /supply -shared cross-client supply/borrowing workflow ───────────────
+// A borrowed supply is committed together with exactly one obligation ledger
+// row and a debit to the selected owner allocation. Supply is the shared
+// workflow; Store has no separate borrow/deduct endpoint.
 router.post(
   "/",
   verifyToken,
@@ -299,123 +277,148 @@ router.post(
   handleUpload,
   async (req, res) => {
     const dropFiles = () => (req.files || []).forEach((f) => fs.unlink(f.path, () => {}));
-    let deducted = false;
-    let storeItemId = null;
-    let ledgerRow = null;
-    let qty = 0;
-
     try {
-      const { goodsSupplied, serialNumber, quantity, supplyDate, clientId, takenFromClientId, transferNote } = req.body;
-      qty = Number(quantity);
-      const normalizedSerial = String(serialNumber || "").trim();
-
+      const {
+        goodsSupplied, serialNumber, quantity, supplyDate, clientId,
+        takenFromClientId, transferNote, sourceAllocationId, sourceOwnerId,
+      } = req.body;
+      const qty = Number(quantity);
+      const normalizedSerial = normalizeSerial(serialNumber);
       if (!String(goodsSupplied || "").trim() || !normalizedSerial || !quantity || !supplyDate || !clientId) {
         dropFiles();
         return res.status(400).json({ message: "All fields are required." });
       }
-      if (!Number.isFinite(qty) || qty <= 0) {
+      if (!Number.isSafeInteger(qty) || qty <= 0) {
         dropFiles();
-        return res.status(400).json({ message: "Enter a valid quantity." });
+        return res.status(400).json({ message: "Enter a positive whole-number quantity." });
       }
       if (Number.isNaN(new Date(supplyDate).getTime())) {
         dropFiles();
         return res.status(400).json({ message: "Enter a valid supply date." });
       }
 
-      // ── optional: stock taken from another client ───────────────────────────
       const isTransfer = takenFromClientId !== undefined && takenFromClientId !== null && String(takenFromClientId).trim() !== "";
       const note = String(transferNote ?? "").trim();
       if (isTransfer) {
         if (!canRecordTransfers(req)) {
           dropFiles();
-          return res.status(403).json({ message: "Only administrators and superadmins can take stock from another client." });
+          return res.status(403).json({ message: "Only administrators and superadmins can borrow stock from another client." });
         }
-        if (!note) {
+        if (note.length < 3 || note.length > 300) {
           dropFiles();
-          return res.status(400).json({ message: "Add a note explaining why stock was taken from another client." });
-        }
-        if (note.length > 300) {
-          dropFiles();
-          return res.status(400).json({ message: "The transfer note must be 300 characters or less." });
+          return res.status(400).json({ message: "Add a borrowing reason (3 to 300 characters)." });
         }
       }
 
       const attachments = (req.files || []).map((f) => ({
-        name:       f.originalname,
-        storedName: f.filename,
-        mimetype:   f.mimetype,
-        size:       f.size,
+        name: f.originalname, storedName: f.filename, mimetype: f.mimetype, size: f.size,
       }));
-
       const clientReference = await resolveClientReference(clientId);
-
       let takenFromReference = null;
       if (isTransfer) {
-        try {
-          takenFromReference = await resolveClientReference(takenFromClientId);
-        } catch {
-          throw new Error("The client the stock was taken from was not found.");
-        }
+        takenFromReference = await resolveClientReference(takenFromClientId);
         if (String(takenFromReference) === String(clientReference)) {
-          throw new Error('"Taken from" must be a different client.');
+          dropFiles();
+          return res.status(400).json({ message: '"Taken from" must be a different client.' });
         }
       }
 
-      // ── find the part in the store and take the stock out ───────────────────
-      const storeItem = await StoreItem.findOne({ serialNumber: exactCI(normalizedSerial) });
+      const storeItem = await StoreItem.findOne({ serialNumber: exactCI(normalizedSerial), isActive: { $ne: false } });
       if (!storeItem) {
-        throw new Error("No matching part was found in store for this serial number.");
+        dropFiles();
+        return res.status(404).json({ message: "No matching stock item was found for this serial number." });
       }
 
-      const updatedItem = await StoreItem.findOneAndUpdate(
-        { _id: storeItem._id, quantity: { $gte: qty } },
-        { $inc: { quantity: -qty } },
-        { new: true }
-      );
-      if (!updatedItem) {
-        throw new Error(`Insufficient stock. Available quantity: ${storeItem.quantity}`);
+      try { assertOperable(storeItem, "supply"); } catch (e) { // FSR-STO-057: unclassified legacy parts are not active yet
+        dropFiles();
+        return res.status(e.status || 409).json({ message: e.message, code: e.code });
       }
-      deducted = true;
-      storeItemId = storeItem._id;
 
-      // ── ledger row first (so the supply can point at it), then the supply ───
+      let sourceOwner = isTransfer ? takenFromReference : null;
+      if (!isTransfer && sourceOwnerId) sourceOwner = await resolveClientReference(sourceOwnerId);
+      const ownerKey = sourceOwner ? `client:${String(sourceOwner)}` : "general";
+      const sourceAllocation = sourceAllocationId
+        ? await StockAllocation.findById(sourceAllocationId)
+        : await StockAllocation.findOne({ item: storeItem._id, ownerKey });
+      if (!sourceAllocation || String(sourceAllocation.item) !== String(storeItem._id)) {
+        dropFiles();
+        return res.status(404).json({ message: "No stock allocation was found for this item and selected owner." });
+      }
+      if (String(sourceAllocation.ownerId ?? "") !== String(sourceOwner ?? "")) {
+        dropFiles();
+        return res.status(400).json({ message: "The selected source allocation does not match the source owner." });
+      }
+
       const supplyId = new mongoose.Types.ObjectId();
-      if (isTransfer) {
-        ledgerRow = await SupplyLedger.create({
-          client: takenFromReference,
-          serialNumber: normalizeSerial(storeItem.serialNumber),
-          goodsSupplied: String(goodsSupplied).trim(),
-          qtyChange: -qty,
-          type: "borrowed_out",
-          relatedSupply: supplyId,
-          note,
-          createdBy: req.userId,
-        });
-      }
+      const result = await runAtomic(async (session, undo, ctx) => {
+        const opts = session ? { session } : {};
+        await ctx.step("supply-stock-debit");
+        const debited = await StockAllocation.findOneAndUpdate(
+          { _id: sourceAllocation._id, quantity: { $gte: qty } },
+          { $inc: { quantity: -qty } },
+          { new: true, ...opts }
+        );
+        if (!debited) throw Object.assign(new Error(`Insufficient stock. Available quantity: ${sourceAllocation.quantity}`), { status: 409 });
+        if (undo) undo.push(() => StockAllocation.collection.updateOne({ _id: sourceAllocation._id }, { $inc: { quantity: qty } }));
 
-      const entry = await Supply.create({
-        _id: supplyId,
-        goodsSupplied,
-        serialNumber: normalizedSerial,
-        quantity: qty,
-        supplyDate,
-        client: clientReference,
-        storeItem: storeItem._id,
-        takenFrom: takenFromReference,
-        transferNote: isTransfer ? note : "",
-        user: req.userId,
-        attachments,
+        const [entry] = await Supply.create([{
+          _id: supplyId,
+          goodsSupplied: String(goodsSupplied).trim(),
+          serialNumber: normalizedSerial,
+          quantity: qty,
+          supplyDate,
+          client: clientReference,
+          storeItem: storeItem._id,
+          storeAllocation: sourceAllocation._id,
+          takenFrom: takenFromReference,
+          transferNote: isTransfer ? note : "",
+          user: req.userId,
+          attachments,
+        }], opts);
+        if (undo) undo.push(() => Supply.collection.deleteOne({ _id: entry._id }));
+
+        if (isTransfer) {
+          await ctx.step("supply-borrow-obligation");
+          const [obligation] = await SupplyLedger.create([{
+            client: takenFromReference,
+            serialNumber: normalizedSerial,
+            goodsSupplied: String(goodsSupplied).trim(),
+            qtyChange: -qty,
+            type: "borrowed_out",
+            relatedSupply: supplyId,
+            note,
+            createdBy: req.userId,
+          }], opts);
+          if (undo) undo.push(() => SupplyLedger.collection.deleteOne({ _id: obligation._id }));
+        }
+
+        const [movement] = await StockMovement.create([{
+          item: storeItem._id,
+          allocation: sourceAllocation._id,
+          ownerType: sourceAllocation.ownerType,
+          ownerId: sourceAllocation.ownerId,
+          movementType: "supply_issue",
+          quantityChange: -qty,
+          balanceBefore: sourceAllocation.quantity,
+          balanceAfter: debited.quantity,
+          relatedSupply: supplyId,
+          reason: isTransfer ? `Cross-client borrow: ${note}` : "Supply issued",
+          createdBy: req.userId,
+        }], opts);
+        if (undo) undo.push(() => StockMovement.collection.deleteOne({ _id: movement._id }));
+        return entry;
       });
 
-      const populated = await populateSupply(Supply.findById(entry._id)).lean();
+      reconcileLowStock([sourceAllocation._id]).catch((e) => console.error("[low stock]", e.message)); // FSR-STO-016
+      const populated = await populateSupply(Supply.findById(result._id)).lean();
       res.status(201).json(serializeSupply(populated));
     } catch (err) {
-      // Undo anything already done: ledger row, store deduction, uploaded files
-      if (ledgerRow) await SupplyLedger.deleteOne({ _id: ledgerRow._id }).catch(() => {});
-      if (deducted) await restoreStock(storeItemId, qty).catch(() => {});
       dropFiles();
       console.error("[supply POST /]", err);
-      res.status(400).json({ message: err.message });
+      res.status(err.status || (err.code === 11000 ? 409 : 400)).json({
+        message: err.code === 11000 ? "This supply has already been recorded." : err.message,
+        ...(err.code === 11000 ? { code: "DUPLICATE_SUPPLY_OBLIGATION" } : {}),
+      });
     }
   }
 );
@@ -424,8 +427,12 @@ router.post(
 // Superadmin-only.
 router.delete("/:id", verifyToken, requireSuperAdmin, async (req, res) => {
   try {
+    const existing = await Supply.findById(req.params.id);
+    if (!existing) return res.status(404).json({ message: "Entry not found." });
+    if (await StockMovement.exists({ relatedSupply: existing._id })) {
+      return res.status(409).json({ message: "This supply entry has already posted an inventory movement and cannot be deleted. A stock return or issue-reversal workflow must be defined before reversing it." });
+    }
     const entry = await Supply.findByIdAndDelete(req.params.id);
-    if (!entry) return res.status(404).json({ message: "Entry not found." });
 
     (entry.attachments || []).forEach(({ storedName }) => {
       if (!storedName) return;
@@ -459,6 +466,10 @@ router.post("/bulk-delete", verifyToken, requireSuperAdmin, async (req, res) => 
     }
 
     const entries = await Supply.find({ _id: { $in: ids } }).select("attachments");
+    const postedMovement = await StockMovement.exists({ relatedSupply: { $in: ids } });
+    if (postedMovement) {
+      return res.status(409).json({ message: "One or more selected supply entries have posted inventory movements and cannot be deleted. A stock return or issue-reversal workflow must be defined before reversing them." });
+    }
     entries.forEach((entry) =>
       (entry.attachments || []).forEach(({ storedName }) => {
         if (!storedName) return;
@@ -482,4 +493,4 @@ router.post("/bulk-delete", verifyToken, requireSuperAdmin, async (req, res) => 
   }
 });
 
-export default router;
+export default router;

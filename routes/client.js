@@ -2,7 +2,7 @@ import mongoose from "mongoose";
 import express from "express";
 import Client from "../models/Client.js";
 import { verifyToken, requireAdmin, requireSuperAdmin } from "../middleware/auth.js";
-import { MACHINE_TYPES, canonicalMachine } from "../models/StoreItem.js";
+import { MACHINE_TYPES, canonicalMachine } from "../utils/machineCatalog.js";
 import { exactCI, isObjectIdString } from "../utils/normalize.js";
 
 const router = express.Router();

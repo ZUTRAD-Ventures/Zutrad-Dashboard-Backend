@@ -35,6 +35,11 @@ const SupplySchema = new mongoose.Schema(
       ref:  "StoreItem",
       default: null,
     },
+    storeAllocation: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "StockAllocation",
+      default: null,
+    },
     // Set only when the stock came out of another client's holding. The owed
     // amount itself lives in the SupplyLedger collection.
     takenFrom: {
@@ -56,4 +61,4 @@ const SupplySchema = new mongoose.Schema(
 // Short reference number (SP-0001) shown in the UI instead of the long Mongo _id.
 SupplySchema.plugin(refNumberPlugin, { name: "supply", prefix: "SP" });
 
-export default mongoose.model("Supply", SupplySchema);
+export default mongoose.model("Supply", SupplySchema);

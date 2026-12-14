@@ -35,5 +35,10 @@ const SupplyLedgerSchema = new mongoose.Schema(
 
 SupplyLedgerSchema.index({ client: 1, serialNumber: 1 });
 SupplyLedgerSchema.index({ relatedSupply: 1 });
+// A cross-client borrowed supply has exactly one obligation row.
+SupplyLedgerSchema.index(
+  { relatedSupply: 1 },
+  { unique: true, partialFilterExpression: { type: "borrowed_out", relatedSupply: { $type: "objectId" } }, name: "uniq_borrow_obligation_per_supply" }
+);
 
 export default mongoose.model("SupplyLedger", SupplyLedgerSchema);
