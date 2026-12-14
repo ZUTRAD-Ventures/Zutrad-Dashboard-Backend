@@ -1,3 +1,4 @@
+import {requireStockTransaction} from "../allocationContract.js";
 import Obligation from '../../../models/Obligation.js';
 import SupplyLedger from '../../../models/SupplyLedger.js';
 import { REQUEST_KINDS, fail, needText, parseQuantity } from '../../../utils/supplyRules.js';
@@ -26,20 +27,20 @@ export const writeOffHandler = {
     const reason = needText(input.reason, 'Write-off reason', 'REASON_REQUIRED');
     if (!isObjectIdString(String(input.obligationId ?? ''))) throw fail(422,'INVALID_OBLIGATION','Select an obligation.');
     const ob = await inSession(Obligation.findById(input.obligationId), ctx);
-    if (!ob || ob.status !== 'open' || ob.outstanding < payload.quantity) throw fail(409,'EXCESS_WRITE_OFF','Quantity exceeds the open obligation.');
+    if (!ob || !ob.sourceAllocation || ob.status !== 'open' || ob.outstanding < payload.quantity) throw fail(409,'EXCESS_WRITE_OFF','Quantity exceeds the open obligation.');
     return { subject: ob._id, payload, reason };
   },
   async approve(ctx, approval) {
-    if (!ctx.session) throw fail(503,'TRANSACTION_REQUIRED','Write-offs require a transaction-enabled database.');
+    requireStockTransaction(ctx);
     await assertPostingPeriodOpen(ctx);
     const p = validate(approval.payload, approval.evidence);
     needText(approval.reason, 'Write-off reason', 'REASON_REQUIRED');
     const ob = await inSession(Obligation.findById(approval.subject), ctx);
-    if (!ob || ob.status !== 'open' || ob.outstanding < p.quantity) throw fail(409,'EXCESS_WRITE_OFF','Quantity exceeds the open obligation.');
+    if (!ob || !ob.sourceAllocation || ob.status !== 'open' || ob.outstanding < p.quantity) throw fail(409,'EXCESS_WRITE_OFF','Quantity exceeds the open obligation.');
     const outstanding = ob.outstanding - p.quantity;
     const changed = await Obligation.updateOne({_id:ob._id,status:'open',outstanding:ob.outstanding}, {$set:{outstanding,status:outstanding ? 'open':'settled'}}, so(ctx));
     if (!changed.modifiedCount) throw fail(409,'OBLIGATION_CHANGED','Obligation changed. Retry.');
-    const row = await insertOne(SupplyLedger, { client:ob.sourceClient, machineAssignment:ob.machineAssignment, sourceMachineSerial:ob.sourceMachineSerial,
+    const row = await insertOne(SupplyLedger, { sourceAllocation:ob.sourceAllocation,client:ob.sourceClient, machineAssignment:ob.machineAssignment, sourceMachineSerial:ob.sourceMachineSerial,
       serialNumber:ob.serialNumber, goodsSupplied:ob.goodsSupplied, qtyChange:p.quantity, type:'write_off', relatedSupply:ob.originSupply, relatedLine:ob.originLine,
       note:approval.reason, sourceKind:'debt_only', obligation:ob._id, approval:approval._id, createdBy:approval.requestedBy, writeOff:p }, ctx);
     return { obligationId:ob._id, ledgerId:row._id, outstanding, stockTreatment:'debt_only' };

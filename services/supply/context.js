@@ -5,8 +5,10 @@ import mongoose from "mongoose";
 import AuditLog from "../../models/AuditLog.js";
 import Client from "../../models/Client.js";
 import StoreItem from "../../models/StoreItem.js";
+import StockAllocation from "../../models/StockAllocation.js";
+import { assertAllocationIdentity } from "./allocationContract.js";
 import AccountingPeriod from "../../models/AccountingPeriod.js";
-import { exactCI, isObjectIdString, normalizeSerial } from "../../utils/normalize.js";
+import { exactCI, isObjectIdString } from "../../utils/normalize.js";
 import { fail, todayKey } from "../../utils/supplyRules.js";
 
 export const so = (ctx) => (ctx.session ? { session: ctx.session } : {});
@@ -35,15 +37,19 @@ export const findClient = async (ref, ctx) => {
   return inSession(Client.findOne({ companyName: exactCI(text) }), ctx);
 };
 
-// A store row by id, or (older callers) by serial number.
-export const findStoreItem = async (ref, ctx) => {
-  if (typeof ref?.storeItemId === "string" && isObjectIdString(ref.storeItemId)) {
-    return inSession(StoreItem.findById(ref.storeItemId), ctx);
+// Allocation IDs are explicit. Never fall back to a serial/catalog lookup: an
+// item may have several independent owner balances.
+export const loadAllocationSource = async (ctx, allocationId, expectedItem = null) => {
+  if (!isObjectIdString(String(allocationId ?? ""))) throw fail(422, "ALLOCATION_REQUIRED", "Choose a stock allocation.");
+  const allocation = await inSession(StockAllocation.findById(allocationId), ctx);
+  if (!allocation) throw fail(409, "ALLOCATION_MISSING", "The stock allocation no longer exists.");
+  const item = await inSession(StoreItem.findById(allocation.item), ctx);
+  assertAllocationIdentity(allocation,item,expectedItem);
+  if (allocation.ownerId) {
+    const owner = await inSession(Client.findById(allocation.ownerId),ctx);
+    if (!owner || owner.isActive === false) throw fail(409,"SOURCE_CLIENT_INACTIVE","The stock owner is no longer an active client.");
   }
-  if (typeof ref?.serialNumber === "string" && ref.serialNumber.trim()) {
-    return inSession(StoreItem.findOne({ serialNumber: exactCI(normalizeSerial(ref.serialNumber)) }), ctx);
-  }
-  return null;
+  return {allocation,item};
 };
 
 export const toId = (v) => (v && mongoose.isValidObjectId(v) ? new mongoose.Types.ObjectId(String(v)) : null);

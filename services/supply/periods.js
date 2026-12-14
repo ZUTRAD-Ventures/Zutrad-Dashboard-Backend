@@ -5,7 +5,7 @@
 // approved after a close simply lands in the next open period; pending requests are not touched.
 import AccountingPeriod from "../../models/AccountingPeriod.js";
 import SupplyApproval from "../../models/SupplyApproval.js";
-import { runAtomic } from "../../utils/atomic.js";
+import { runStockAtomic as runAtomic } from "../../utils/atomic.js";
 import { fail, todayKey } from "../../utils/supplyRules.js";
 import { isObjectIdString } from "../../utils/normalize.js";
 import { audit, so } from "./context.js";

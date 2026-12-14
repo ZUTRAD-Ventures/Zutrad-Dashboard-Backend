@@ -1,3 +1,5 @@
+> **Checkpoint 003 development warning:** This combined backend has six intentional unresolved model/route conflicts. Do not start or migrate it. Read [CHECKPOINT_STATUS.md](CHECKPOINT_STATUS.md) before using the original setup instructions below.
+
 # Zutrad Backend
 
 Zutrad Backend is the Node.js/Express API for managing clients, maintenance logs, reports, store items, supply entries, and calendar events for the Zutrad platform.
@@ -8,8 +10,8 @@ Zutrad Backend is the Node.js/Express API for managing clients, maintenance logs
 - Client and machine management
 - Maintenance logging and completion tracking
 - Report submission (optional Line/Invoice/PO/Waybill numbers, up to 10 verified attachments), Super Admin approval and rejection (mandatory reason, submitter notified), withdrawal, history with status filters and scoped search, details and audited attachment downloads, 90-day archiving, and two-person permanent deletion with retention and legal-hold checks
-- Store management, including bulk import from Excel / CSV
-- Supply management with file attachments, store stock deduction, and stock taken from another client (the "owed" ledger)
+- Store catalog and owner-specific stock allocations, Parts/Consumables, metadata history, approved transfers/adjustments, receipts, and movement audit trails
+- Supply management with file attachments, allocation-based stock deduction, and cross-client borrowing through the shared "owed" ledger
 - Schedules: tasks assigned by administrators, completed rows archived after 21 days
 - Calendar event management
 - MongoDB persistence with Mongoose
@@ -56,6 +58,18 @@ clamd must allow files up to the 100 MB attachment limit: set `StreamMaxLength 1
 ```bash
 npm install
 ```
+
+## Store allocation migration
+
+Before deploying this Store/Stock update to an existing database, back up MongoDB and run the idempotent migration once:
+
+```bash
+npm run migrate:store
+```
+
+The migration preserves existing item IDs and serials, creates owner allocations and opening movements, and reports legacy items that need a verified stock code. Do not copy a manufacturer part number into the stock-code field without business confirmation. Production should use a MongoDB replica set for crash-safe multi-document atomicity.
+
+See [`docs/FSR-STO-traceability.md`](docs/FSR-STO-traceability.md) for requirement mapping, API changes, deployment notes, assumptions, and unresolved decisions.
 
 ## Running the Server
 

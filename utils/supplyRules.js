@@ -1,7 +1,8 @@
 // Pure rules for the Supply module (FSR-SUP-002 ... 017). No database access here,
 // so every rule can be unit-tested and changed in one place.
 import { parseDateKey, calendarDaysBetween } from "./businessTime.js";
-import { Abort } from "./atomic.js";
+import { Abort } from "./abort.js";
+import { itemTypeOf } from "../models/itemTypes.js";
 
 // FSR-SUP-003 names Africa/Lagos explicitly. The Schedule business calendar's
 // timezone can be changed by a Super Admin, so Supply deliberately does NOT read it.
@@ -75,10 +76,12 @@ export const normKey = (v) => String(v ?? "").trim().toUpperCase().replace(/\s+/
 // Accepts a Store row or a line snapshot. This is the one place to change if a
 // catalogue is added later.
 export const stockIdentityKey = (item) => {
-  if ((item?.itemType ?? "part") === "consumable") {
+  const type = itemTypeOf(item?.itemType);
+  if (type === "consumable") {
     const description = normKey(item.machinePart ?? item.goodsSupplied);
     return description ? `C|${description}|${normKey(item.machine)}` : "";
   }
+  if (type !== "part") return "";
   const part = normKey(item?.partNumber);
   return part ? `P|${part}` : "";
 };
@@ -86,6 +89,11 @@ export const isSamePart = (a, b) => {
   const key = stockIdentityKey(a);
   return key !== "" && key === stockIdentityKey(b);
 };
+
+// New unified Store rows identify a SKU by its stable catalog ID. Do not
+// treat two different catalog records as interchangeable because descriptions
+// or manufacturer numbers happen to match. Legacy matching remains read-only.
+export const sameCatalogItem = (a,b) => Boolean(a?._id && b?._id && String(a._id)===String(b._id));
 
 // Four-eyes rule used by every approval kind.
 export const approverProblem = ({ requestedBy, actorId, actorRole }) => {

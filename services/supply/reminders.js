@@ -8,7 +8,7 @@ import { ELIGIBLE, notify } from '../../utils/notify.js';
 import { todayKey, fail } from '../../utils/supplyRules.js';
 import { calendarDaysBetween } from '../../utils/businessTime.js';
 import { dueEvents } from '../../utils/supplyObligationRules.js';
-import { runAtomic } from '../../utils/atomic.js';
+import { runStockAtomic as runAtomic } from '../../utils/atomic.js';
 import { audit, so } from './context.js';
 import { isObjectIdString } from '../../utils/normalize.js';
 export const getReminderSettings=async()=>await SupplyReminderSettings.findById('supply').lean() ?? {overdueDays:14,intervalDays:7,designatedSuperAdmin:null,borrowerContacts:[]};

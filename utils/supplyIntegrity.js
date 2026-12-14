@@ -1,6 +1,7 @@
 // Checks that must always hold for the Supply module. Used by the tests and by
 // scripts/check-supply-integrity.js (run it after a deploy or a migration).
-import MachineAssignment from "../models/MachineAssignment.js";
+import PartAssignment from "../models/PartAssignment.js";
+import StockAllocation from "../models/StockAllocation.js";
 import StoreItem from "../models/StoreItem.js";
 import Obligation from "../models/Obligation.js";
 import SupplyLedger from "../models/SupplyLedger.js";
@@ -11,15 +12,22 @@ import { MAX_LINES } from "./supplyRules.js";
 
 export const checkSupplyIntegrity = async () => {
   const problems = [];
-  for (const a of await MachineAssignment.find({ quantity: { $lt: 0 } }).lean()) problems.push(`Machine assignment ${a._id} has negative stock.`);
-  const negative = await StoreItem.find({ quantity: { $lt: 0 } }).select("serialNumber quantity").lean();
-  negative.forEach((i) => problems.push(`Store row ${i.serialNumber} has negative stock (${i.quantity}).`));
+  for (const a of await PartAssignment.find({ quantity: { $lt: 0 } }).lean()) problems.push(`Machine assignment ${a._id} has negative stock.`);
+  const assignments=await PartAssignment.find().lean();
+  const totals=new Map();for(const a of assignments)totals.set(String(a.allocation),(totals.get(String(a.allocation))??0)+a.quantity);
+  const allocations=await StockAllocation.find().lean();
+  const byId=new Map(allocations.map(a=>[String(a._id),a]));
+  for(const a of allocations){if(!Number.isSafeInteger(a.quantity)||a.quantity<0||!Number.isSafeInteger(a.assignedQuantity)||a.assignedQuantity<0)problems.push(`Allocation ${a._id}: invalid balance.`);if(a.assignedQuantity!==(totals.get(String(a._id))??0))problems.push(`Allocation ${a._id}: assigned total differs from assignment register.`);}
+  for(const a of assignments){const al=byId.get(String(a.allocation));if(!al||String(al.item)!==String(a.item)||String(al.ownerId)!==String(a.client))problems.push(`Assignment ${a._id}: missing or mismatched allocation.`);}
+  const negative = await StoreItem.find({ quantity: { $lt: 0 } }).select("serialNumber +quantity").lean();
+  negative.forEach((i) => problems.push(`Legacy Store row ${i.serialNumber} has negative stock (${i.quantity}).`));
 
   // outstanding must equal minus the sum of this obligation's ledger rows
   const sums = new Map((await SupplyLedger.aggregate([
     { $match: { obligation: { $ne: null } } }, { $group: { _id: "$obligation", total: { $sum: "$qtyChange" } } },
   ])).map((r) => [String(r._id), r.total]));
-  for (const ob of await Obligation.find({ legacy: false }).lean()) {
+  for (const ob of await Obligation.find({}).lean()) {
+    if(!ob.sourceAllocation||!byId.has(String(ob.sourceAllocation)))problems.push(`Obligation ${ob._id}: missing source allocation.`);
     const expected = -(sums.get(String(ob._id)) ?? 0);
     if (ob.outstanding !== expected) problems.push(`Obligation ${ob.refNo ?? ob._id}: outstanding ${ob.outstanding} but the ledger says ${expected}.`);
     if (ob.outstanding < 0 || ob.outstanding > ob.quantity) problems.push(`Obligation ${ob.refNo ?? ob._id}: outstanding ${ob.outstanding} is outside 0..${ob.quantity}.`);
@@ -50,6 +58,7 @@ export const checkSupplyIntegrity = async () => {
       const out = moves.get(`${l._id}|supply_out`) ?? 0;
       const back = moves.get(`${l._id}|supply_reversal_in`) ?? 0;
       const posted = l.status === "posted" || l.status === "reversed";
+      if(posted&&!l.storeAllocation)problems.push(`Supply ${ref}: line ${l.serialNumber} has no allocation.`);
       if (posted && out !== 1) problems.push(`Supply ${ref}: line ${l.serialNumber} is ${l.status} but has ${out} stock-out movements (expected 1).`);
       if (!posted && out !== 0) problems.push(`Supply ${ref}: line ${l.serialNumber} is ${l.status} but has stock-out movements.`);
       if (back > 1 || (back === 1 && l.status !== "reversed")) problems.push(`Supply ${ref}: line ${l.serialNumber} has an unexpected stock-return movement.`);

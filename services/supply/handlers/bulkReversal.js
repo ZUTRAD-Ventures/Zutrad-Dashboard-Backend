@@ -5,9 +5,9 @@ import { isObjectIdString } from '../../../utils/normalize.js';
 import { inSession, so, audit } from '../context.js';
 import { supplyReversalHandler } from './supplyReversal.js';
 import { approvalSources } from "../approvalSources.js";
-import { runAtomic, Abort } from '../../../utils/atomic.js';
+import { runStockAtomic as runAtomic, Abort } from '../../../utils/atomic.js';
 
-const requireTx = ctx => { if (!ctx.session) throw fail(503,'TRANSACTION_REQUIRED','Bulk reversals require database transactions.'); };
+import {requireStockTransaction as requireTx} from "../allocationContract.js";
 const validate = input => {
   if (!Array.isArray(input.items) || input.items.length < 1 || input.items.length > 100) throw fail(422,'BATCH_SIZE','Select 1–100 entries or lines.');
   const seen = new Map();

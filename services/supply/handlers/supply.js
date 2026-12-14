@@ -1,3 +1,4 @@
+import SupplyImportBatch from "../../../models/SupplyImportBatch.js";
 import {lowStockNotices} from "../lowStock.js";
 import { attachmentOf, assertClean, enforceLimits } from "../attachments.js";
 import path from "node:path";
@@ -6,23 +7,23 @@ import { mayImport } from "../history.js";
 // New supply entry: FSR-SUP-002 (part snapshot), 003 (client + date rules),
 // 004 (available stock), 005 (normal supply), 006 (cross-client), 007 (borrow).
 import Supply from "../../../models/Supply.js";
-import StoreItem from "../../../models/StoreItem.js";
 import User from "../../../models/User.js";
 import Client from "../../../models/Client.js";
 import Obligation from "../../../models/Obligation.js";
 import SupplyLedger from "../../../models/SupplyLedger.js";
 import { ITEM_TYPES, itemTypeOf } from "../../../models/itemTypes.js";
-import { normalizeSerial } from "../../../utils/normalize.js";
+import { normalizeSerial, normalizeStockCode } from "../../../utils/normalize.js";
 import { isPlainObject } from "../../../utils/scheduleValidation.js";
 import {
   REQUEST_KINDS, MAX_LINES, fail, classifySupplyDate, noonUtc, needText, checkText, parseQuantity, normKey, stockLineErrors,
 } from "../../../utils/supplyRules.js";
-import { findClient, findStoreItem, inSession, insertOne, so, assertPostingPeriodOpen } from "../context.js";
+import { findClient, loadAllocationSource, inSession, insertOne, so, assertPostingPeriodOpen } from "../context.js";
 import { isObjectIdString } from "../../../utils/normalize.js";
-import { loadMachineSource, requireMachineTransaction } from "../machine.js";
+import { loadMachineSource } from "../machine.js";
 import { ELIGIBLE } from "../../../utils/notify.js";
 import { enqueue } from "../../../utils/outbox.js";
 import { moveStock } from "../stock.js";
+import { requireStockTransaction } from "../allocationContract.js";
 
 const isAdminRole = (a) => a.role === "administrator" || a.role === "superadmin";
 const has = (v) => typeof v === "string" ? v.trim() !== "" : v !== undefined && v !== null && v !== "";
@@ -36,7 +37,8 @@ const checkIdentity = (raw, item, label) => {
     (has(raw.itemType) && String(raw.itemType).trim().toLowerCase() !== itemTypeOf(item.itemType)) ||
     (has(raw.serialNumber) && normalizeSerial(raw.serialNumber) !== normalizeSerial(item.serialNumber)) ||
     (has(raw.goodsSupplied) && !eq(raw.goodsSupplied, item.machinePart)) ||
-    (has(raw.partNumber) && normKey(raw.partNumber) !== normKey(item.partNumber));
+    (has(raw.partNumber) && normKey(raw.partNumber) !== normKey(item.partNumber)) ||
+    (has(raw.stockCode) && normalizeStockCode(raw.stockCode) !== normalizeStockCode(item.stockCode));
   if (mismatch) {
     throw fail(422, "IDENTITY_MISMATCH", `${label}: the description or identifiers do not match the selected Store item (type, serial number, description or part number). Identity comes from the Store.`);
   }
@@ -90,14 +92,18 @@ export const supplyHandler = {
         try { machineSource = await loadMachineSource(ctx, raw.machineAssignmentId, { ownerRequired: true }); }
         catch (e) { if (!e.body) throw e; bad(e.body.code, e.body.message); continue; }
       }
-      const item = machineSource?.item ?? await findStoreItem(raw, ctx);
+      let source;
+      try { source = machineSource ?? await loadAllocationSource(ctx, raw.storeAllocationId ?? raw.allocationId, raw.storeItemId); }
+      catch(e) { if(!e.body) throw e; bad(e.body.code,e.body.message); continue; }
+      const {item,allocation}=source;
+      if(machineSource && (raw.storeAllocationId || raw.allocationId) && !same(raw.storeAllocationId ?? raw.allocationId,allocation._id)){bad("ALLOCATION_MISMATCH","Machine allocation does not match.");continue;}
       if (!item) { bad("PART_NOT_FOUND", `choose ${has(raw.itemType) && String(raw.itemType).toLowerCase() === "consumable" ? "a consumable" : "an item"} from the Store.`); continue; }
       try { checkIdentity(raw, item, label); } catch (e) { bad(e.body?.code ?? "IDENTITY_MISMATCH", e.body?.message?.replace(`${label}: `, "") ?? "does not match the Store."); continue; }
 
       let takenFrom = null;
       let transferNote = "";
       let impactAssessment = "";
-      const sourceKind = machineSource ? "machine" : !item.client ? "general_stock" : same(item.client, recipient._id) ? "own_allocation" : "other_client";
+      const sourceKind = machineSource ? "machine" : !allocation.ownerId ? "general_stock" : same(allocation.ownerId, recipient._id) ? "own_allocation" : "other_client";
       if(input.imported && sourceKind === "other_client" && !isAdminRole(actor)) {bad("IMPORT_BORROW_FORBIDDEN","Only Admins and Super Admins may import borrowing rows.");continue;}
       if (has(raw.sourceKind) && raw.sourceKind !== sourceKind) { bad("SOURCE_KIND_MISMATCH", "The selected source does not match this item."); continue; }
       if (machineSource) {
@@ -113,33 +119,33 @@ export const supplyHandler = {
         takenFrom = await findClient(String(raw.takenFromClientId), ctx);
         if (!takenFrom) { bad("SOURCE_CLIENT_NOT_FOUND", "the client the stock is taken from was not found."); continue; }
         if (same(takenFrom._id, recipient._id)) { bad("SAME_CLIENT", '"Taken from" must be a different client from the recipient.'); continue; }
-        if (!same(item.client, takenFrom._id)) { bad("WRONG_SOURCE_OWNER", `this item is not in ${takenFrom.companyName}'s allocation.`); continue; }
+        if (!same(allocation.ownerId, takenFrom._id)) { bad("WRONG_SOURCE_OWNER", `this item is not in ${takenFrom.companyName}'s allocation.`); continue; }
         const note = checkText(raw.transferNote, `${label}: justification`);
         if (!note.ok) { bad("JUSTIFICATION_REQUIRED", note.message.replace(`${label}: `, "")); continue; }
         transferNote = note.value;
-      } else if (item.client && !same(item.client, recipient._id)) {
+      } else if (allocation.ownerId && !same(allocation.ownerId, recipient._id)) {
         bad("WRONG_SOURCE_OWNER", 'this item is another client\'s allocation. Use "Taken from" (administrators only) to supply it.');
         continue;
       }
 
-      const balanceKey = String(machineSource?.assignment._id ?? item._id);
+      const balanceKey = String(machineSource?.assignment._id ?? allocation._id);
       if(found.has(balanceKey)){bad("DUPLICATE_LINE","Adjust the quantity on the first line for this item and source.");continue;}
-      found.set(balanceKey, machineSource ? { quantity: machineSource.assignment.quantity, serialNumber: item.serialNumber } : item);
+      found.set(balanceKey, machineSource ? { quantity: machineSource.assignment.quantity, serialNumber: item.serialNumber } : {quantity:allocation.quantity,serialNumber:item.serialNumber});
       const type = itemTypeOf(item.itemType);
       lines.push({
-        index: i, storeItem: item._id, quantity,
+        index: i, storeItem: item._id, storeAllocation: allocation._id, quantity,
         itemType: type, serialNumber: item.serialNumber,
         // consumables never carry a part number (FSR-SUP-035)
         partNumber: ITEM_TYPES[type].hasPartNumber ? item.partNumber ?? "" : "",
-        stockCode: item.refNo ?? "", goodsSupplied: item.machinePart, machine: item.machine ?? "",
+        stockCode: item.stockCode ?? "", goodsSupplied: item.machinePart, machine: item.machine ?? "",
         sourceKind, machineAssignment: machineSource?.assignment._id ?? null,
         sourceMachineId: machineSource?.machine._id ?? null, sourceMachineSerial: machineSource?.machine.serialNumber ?? "",
-        impactAssessment, sourceOwner: machineSource?.client._id ?? item.client ?? null, takenFrom: takenFrom?._id ?? null, transferNote, status: "pending",
+        impactAssessment, sourceOwner: machineSource?.client._id ?? allocation.ownerId ?? null, takenFrom: takenFrom?._id ?? null, transferNote, status: "pending",
       });
     }
     // Pass 2 (FSR-SUP-004, 039): the lines that are fine so far are checked against the balance
     // of their source row, adding up every line that draws on the same row.
-    for (const e of stockLineErrors(lines.map(l => ({ ...l, storeItem: l.machineAssignment ?? l.storeItem })), found)) {
+    for (const e of stockLineErrors(lines.map(l => ({ ...l, storeItem: l.machineAssignment ?? l.storeAllocation })), found)) {
       lineErrors.push({ line: lines[e.line].index, code: e.code, available: e.available, message: `Line ${lines[e.line].index + 1}: ${e.message}` });
     }
     if (lineErrors.length) {
@@ -177,30 +183,31 @@ export const supplyHandler = {
 
   // FSR-SUP-005: re-check everything, then post. Nothing here trusts the request-time check.
   async approve(ctx, approval) {
+    requireStockTransaction(ctx);
     const supply = await inSession(Supply.findById(approval.subject), ctx);
     if (!supply || supply.status !== "pending_approval") throw fail(409, "NOT_PENDING", "This supply is no longer waiting for approval.");
-    if(supply.importBatch && !ctx.session) throw fail(503,"TRANSACTION_REQUIRED","Imported supplies require a MongoDB transaction.");
-    if(supply.importBatch){const requester=await inSession(User.findById(approval.requestedBy),ctx);if(!requester||requester.isActive===false||!requester.isApproved||!mayImport(requester))throw fail(403,"IMPORT_FORBIDDEN","Importer permission was revoked.");}
     await assertClean(supply.attachments??[],path.resolve(path.dirname(fileURLToPath(import.meta.url)),"../../../../uploads/supply"));
     const recipient = await inSession(Client.findById(supply.client).select("isActive companyName").lean(), ctx);
     if (!recipient || recipient.isActive === false) throw fail(409, "RECIPIENT_INACTIVE", "The recipient is no longer an active client.");
     await assertPostingPeriodOpen(ctx);
 
-    if (supply.lines.some(l => l.takenFrom)) {
-      if (supply.lines.some(l => l.machineAssignment)) requireMachineTransaction(ctx);
-      const requester = await inSession(User.findById(approval.requestedBy).select("role permissions isApproved isActive"), ctx);
-      if (!requester || !requester.isApproved || requester.isActive === false || !isAdminRole(requester) || (requester.role !== "superadmin" && !requester.permissions.includes("supply"))) throw fail(403, "BORROW_FORBIDDEN", "The requester no longer has permission to borrow.");
+    const requester = await inSession(User.findById(approval.requestedBy).select("role permissions isApproved isActive"),ctx);
+    if(!requester || !requester.isApproved || requester.isActive===false || (requester.role!=="superadmin" && !requester.permissions?.includes("supply"))) throw fail(403,"SUPPLY_REQUIRED","The requester no longer has permission to submit supplies.");
+    if(supply.importBatch && !mayImport(requester)) throw fail(403,"IMPORT_FORBIDDEN","Importer permission was revoked.");
+    if(supply.importBatch){
+      const batch=await SupplyImportBatch.findOne({actor:supply.user,batchId:supply.importBatch}).session(ctx.session);
+      if(!batch)throw fail(409,'IMPORT_BATCH_MISSING','Import batch is missing; review the import before posting.');
+      const active=await SupplyImportBatch.updateOne({_id:batch._id,status:{$in:['processing','complete']}},{$inc:{postingFence:1}},so(ctx));
+      if(!active.matchedCount)throw fail(409,'IMPORT_CANCELLED','Import cancellation has started. No stock was posted.');
     }
-    const original = supply.toObject();
+    if(supply.lines.some(l=>l.takenFrom||l.machineAssignment) && !isAdminRole(requester)) throw fail(403,"BORROW_FORBIDDEN","The requester no longer has permission to borrow.");
     const claimed = await Supply.findOneAndUpdate({ _id: supply._id, status: "pending_approval" }, { $set: { status: "posted", postedAt: ctx.postedAt } }, { new: true, ...so(ctx) });
     if (!claimed) throw fail(409, "NOT_PENDING", "This supply is no longer waiting for approval.");
-    if (ctx.undo) ctx.undo.push(() => Supply.collection.updateOne({ _id: supply._id }, { $set: { status: "pending_approval", postedAt: null, lines: original.lines } }));
 
     // FSR-SUP-018: approving a replacement links it to the original in the same transaction.
     if (supply.replaces) {
       const linked = await Supply.updateOne({ _id: supply.replaces, status: "reversed", replacedBy: null }, { $set: { replacedBy: supply._id } }, so(ctx));
       if (!linked.modifiedCount) throw fail(409, "NOT_REPLACEABLE", "The original entry can no longer be replaced.");
-      if (ctx.undo) ctx.undo.push(() => Supply.collection.updateOne({ _id: supply.replaces }, { $set: { replacedBy: null } }));
     }
 
     const patch = {};
@@ -220,14 +227,17 @@ export const supplyHandler = {
         owners.set(owner,[...(owners.get(owner)??[]),`${line.quantity} × ${line.goodsSupplied} from machine ${line.sourceMachineSerial}`]);
       }
       if(line.takenFrom) needText(line.transferNote,"Justification","JUSTIFICATION_REQUIRED");
-      const item = machineSource?.item ?? await inSession(StoreItem.findById(line.storeItem), ctx);
+      const {item,allocation} = machineSource ?? await loadAllocationSource(ctx,line.storeAllocation,line.storeItem);
+      if(!line.storeAllocation || !same(allocation._id,line.storeAllocation)) throw fail(409,"ALLOCATION_MISMATCH","Source allocation changed or requires migration.");
+      const actualKind=machineSource?"machine":!allocation.ownerId?"general_stock":same(allocation.ownerId,supply.client)?"own_allocation":"other_client";
+      if(actualKind!==line.sourceKind || !same(allocation.ownerId,line.sourceOwner) || ((actualKind==="other_client"||actualKind==="machine")?!same(line.takenFrom,allocation.ownerId):Boolean(line.takenFrom))) throw fail(409,"SOURCE_KIND_MISMATCH","Source ownership changed after request.");
       if (!item) throw fail(409, "PART_MISSING", `Line ${i + 1}: the part no longer exists in the Store.`);
       if (itemTypeOf(item.itemType) !== itemTypeOf(line.itemType) || item.serialNumber !== line.serialNumber || normKey(item.partNumber) !== normKey(line.partNumber) ||
-          item.machinePart !== line.goodsSupplied || (!machineSource && !same(item.client, line.sourceOwner))) {
+          item.machinePart !== line.goodsSupplied || normalizeStockCode(item.stockCode) !== normalizeStockCode(line.stockCode) || (!machineSource && !same(allocation.ownerId, line.sourceOwner))) {
         throw fail(409, "PART_CHANGED", `Line ${i + 1}: the Store part was changed after this request. Submit the supply again.`);
       }
       const mv = await moveStock(ctx, {
-        itemId: line.storeItem, machineAssignment: line.machineAssignment, delta: -line.quantity, kind: "supply_out", approval: approval._id,
+        allocationId: line.storeAllocation, itemId: line.storeItem, machineAssignment: line.machineAssignment, delta: -line.quantity, kind: "supply_out", approval: approval._id,
         supply: supply._id, line: line._id, effectiveDate: supply.supplyDateKey,
       });
       movements.push(mv._id);
@@ -236,13 +246,13 @@ export const supplyHandler = {
         await ctx.step(`supply_owed:${i + 1}`);
         const serial = normalizeSerial(line.serialNumber);
         const ob = await insertOne(Obligation, {
-          machineAssignment: line.machineAssignment, sourceMachineSerial: line.sourceMachineSerial, sourceClient: line.takenFrom, borrowerClient: supply.client, sourceItem: line.storeItem, serialNumber: serial,
+          machineAssignment: line.machineAssignment, sourceMachineSerial: line.sourceMachineSerial, sourceClient: line.takenFrom, borrowerClient: supply.client, sourceItem: line.storeItem, sourceAllocation: line.storeAllocation, serialNumber: serial,
           itemType: itemTypeOf(line.itemType), partNumber: line.partNumber, goodsSupplied: line.goodsSupplied, quantity: line.quantity, outstanding: line.quantity,
           originalBorrowAt: ctx.postedAt, stockCode: line.stockCode, originSupply: supply._id, originLine: line._id, originApproval: approval._id,
         }, ctx);
         await insertOne(SupplyLedger, {
           machineAssignment: line.machineAssignment, sourceMachineSerial: line.sourceMachineSerial, client: line.takenFrom, serialNumber: serial, goodsSupplied: line.goodsSupplied, qtyChange: -line.quantity,
-          type: "borrowed_out", sourceKind: line.sourceKind, relatedSupply: supply._id, relatedLine: line._id, note: line.transferNote, createdBy: approval.requestedBy,
+          sourceAllocation: line.storeAllocation, type: "borrowed_out", sourceKind: line.sourceKind, relatedSupply: supply._id, relatedLine: line._id, note: line.transferNote, createdBy: approval.requestedBy,
           obligation: ob._id, approval: approval._id, movements: [mv._id],
         }, ctx);
         obligationId = ob._id;
@@ -265,8 +275,8 @@ export const supplyHandler = {
   },
 
   // Used for a rejection by a different Super Admin and for a withdrawal by the requester.
-  async reject(ctx, approval, { withdrawn = false } = {}) {
-    const next = withdrawn ? "withdrawn" : "rejected";
+  async reject(ctx, approval, { withdrawn = false, expired = false } = {}) {
+    const next = expired ? "expired" : withdrawn ? "withdrawn" : "rejected";
     // a rejected or withdrawn replacement releases its link so another can be logged (FSR-SUP-018)
     const before = await Supply.findOneAndUpdate({ _id: approval.subject, status: "pending_approval" }, { $set: { status: next, replacementActive: false } }, { ...so(ctx) });
     if (!before) throw fail(409, "NOT_PENDING", "This supply is no longer waiting for approval.");
