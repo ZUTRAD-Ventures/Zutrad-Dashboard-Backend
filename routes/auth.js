@@ -1,3 +1,4 @@
+import { SUPERADMIN_ONLY_GRANTS } from "../config/storePolicy.js";
 import express from "express";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
@@ -405,6 +406,10 @@ router.patch("/users/:id/permissions", verifyToken, requireAdmin, async (req, re
 
     // FSR-SCH-024 / 025: Schedule import and export permissions ("schedule:...")
     // are special grants that only a Super Admin may add or remove.
+    // FSR-STO-017 / 020: Store import and export ("store:import", "store:export") follow the same rule.
+    const scheduleGrants = (list) => (list || []).filter((p) => p.startsWith("schedule:") || p === "reportExport" || SUPERADMIN_ONLY_GRANTS.includes(p)).sort().join("|");
+    if (scheduleGrants(target.permissions) !== scheduleGrants(permissions) && req.userRole !== "superadmin") {
+      return res.status(403).json({ message: "Only a Super Admin can grant or remove Schedule import/export, Report export and Store import/export permission." });
     const scheduleGrants = (list) => (list || []).filter((p) => p.startsWith("schedule:") || p.startsWith("supply:") || p === "reportExport").sort().join("|");
     if (scheduleGrants(target.permissions) !== scheduleGrants(permissions) && req.userRole !== "superadmin") {
       return res.status(403).json({ message: "Only a Super Admin can grant or remove Schedule, Supply and Report special permissions." });

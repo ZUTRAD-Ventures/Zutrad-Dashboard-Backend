@@ -18,8 +18,10 @@ const pick = (v, id) => (typeof v === "function" ? v(id) : v);
 // (FSR-SCH-029).
 export const buildItems = (recipients, payload) => {
   const unique = [...new Set((recipients ?? []).filter(Boolean).map(String))];
-  const { event, dedupeKey, scheduleId = null, link } = payload;
+  const { event, dedupeKey, scheduleId = null, link, type = "schedule" } = payload;
   return unique.map((recipient) => ({
+    recipient, event, dedupeKey: String(dedupeKey), schedule: scheduleId,
+    title: pick(payload.title, recipient), message: pick(payload.message, recipient), type,
     type: payload.type ?? "schedule", recipient, event, dedupeKey: String(dedupeKey), schedule: scheduleId,
     title: pick(payload.title, recipient), message: pick(payload.message, recipient),
     link: link ?? (scheduleId ? `/schedule?task=${scheduleId}` : "/schedule"),

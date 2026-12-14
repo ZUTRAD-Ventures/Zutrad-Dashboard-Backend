@@ -54,10 +54,10 @@ const requireReportAccess = (req, res, next) =>
     ? next()
     : res.status(403).json({ message: "You do not have access to the Report module." });
 
-// Anyone who can open the Report module may submit. "reportSubmit" is kept as an
-// explicit grant for backwards compatibility, but nothing needs to hand it out.
+// Opening the Report module and submitting reports are separate grants.
+// Super Admins inherit both through holds(); other roles need reportSubmit.
 const requireReportSubmission = (req, res, next) =>
-  holds(req, REPORT_SUBMIT_PERMISSION) || holds(req, REPORT_PAGE_PERMISSION)
+  holds(req, REPORT_SUBMIT_PERMISSION)
     ? next()
     : res.status(403).json({ message: "You do not have permission to submit reports." });
 
