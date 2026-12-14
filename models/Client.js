@@ -1,6 +1,6 @@
 import mongoose from "mongoose";
 import { refNumberPlugin } from "../utils/refNumber.js";
-import { MACHINE_TYPES, canonicalMachine, isActiveMachineName } from "../utils/machineCatalog.js";
+import { MACHINE_TYPES, canonicalMachine } from "./StoreItem.js";
 
 const MachineSchema = new mongoose.Schema({
   serialNumber: { type: String, required: true },
@@ -13,7 +13,7 @@ const MachineSchema = new mongoose.Schema({
     set: canonicalMachine,
     get: canonicalMachine,
     validate: {
-      validator: (v) => isActiveMachineName(v),
+      validator: (v) => MACHINE_TYPES.includes(canonicalMachine(v)),
       message: (props) => `${props.value} is not a valid machine type. Use one of: ${MACHINE_TYPES.join(", ")}.`,
     },
   },
@@ -28,8 +28,6 @@ const ClientSchema = new mongoose.Schema(
   {
     companyName: { type: String, required: true, trim: true },
     address: { type: String, trim: true },
-    // Existing clients remain active unless explicitly deactivated. Store
-    // allocations may only target clients whose isActive flag is not false.
     // FSR-SUP-003: only an active client can receive a supply. Records created
     // before this field existed count as active (the check is `!== false`).
     isActive: { type: Boolean, default: true },

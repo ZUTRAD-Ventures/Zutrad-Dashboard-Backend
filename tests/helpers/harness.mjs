@@ -93,10 +93,10 @@ export const startHarness = async ({ dbName, port, env = {}, users = null }) => 
   let passed = 0;
   const test = async (name, fn) => {
     try { await fn(); passed++; console.log("  ✓", name); }
-    catch (e) { console.error("  ✗", name, "\n   ", e.stack?.split("\n").slice(0, +(process.env.STACK_LINES || 3)).join("\n    ") ?? e.message); process.exitCode = 1; }
+    catch (e) { console.error("  ✗", name, "\n   ", e.stack?.split("\n").slice(0, 3).join("\n    ") ?? e.message); process.exitCode = 1; }
   };
   const finish = async () => { console.log(`\n${passed} passed`); await stop(); process.exit(process.exitCode || 0); };
   const p95 = (xs) => { const s = [...xs].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.ceil(s.length * 0.95) - 1)]; };
 
-  return { BASE, ...M, time, mongoose, U, T, call, dayKey, OK, newTask, propose, submit, approve, sendBack, approveCorr, requestCancel, approveCancel, arm, oid, pastTask, test, finish, restart, p95, URI, BASE };
+  return { ...M, time, mongoose, U, T, call, dayKey, OK, newTask, propose, submit, approve, sendBack, approveCorr, requestCancel, approveCancel, arm, oid, pastTask, test, finish, restart, p95, URI, BASE };
 };

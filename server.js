@@ -25,21 +25,6 @@ import ScheduleSettings from "./models/ScheduleSettings.js";
 import Notification from "./models/Notification.js";
 import ScheduleAudit from "./models/ScheduleAudit.js";
 import PendingNotification from "./models/PendingNotification.js";
-import StockAllocation from "./models/StockAllocation.js";
-import StockMovement from "./models/StockMovement.js";
-import StockOperationRequest from "./models/StockOperationRequest.js";
-import StockItemHistory from "./models/StockItemHistory.js";
-import StoreItem from "./models/StoreItem.js";
-import SupplyLedger from "./models/SupplyLedger.js";
-import SerialReservation from "./models/SerialReservation.js";
-import Counter from "./models/Counter.js";
-import MachineCategory from "./models/MachineCategory.js";
-import StoreSettings from "./models/StoreSettings.js";
-import PartAssignment from "./models/PartAssignment.js";
-import StoreImportBatch from "./models/StoreImportBatch.js";
-import MigrationException from "./models/MigrationException.js";
-import { ensureMachineCategories } from "./services/machineCategories.js";
-import { ensureSerialCounters } from "./utils/serial.js";
 import mongoose from "mongoose";
 import Supply from "./models/Supply.js";
 import SupplyLedger from "./models/SupplyLedger.js";
@@ -52,7 +37,6 @@ dotenv.config();
 // Make sure the collections and indexes exist up front: MongoDB transactions
 // (used for atomic corrections and imports) cannot create collections on older servers.
 const SCHEDULE_MODELS = [ScheduleHistory, ScheduleCorrection, ScheduleCancellation, ScheduleSettings, Notification, BusinessCalendar, ScheduleExportLog, ScheduleAudit, PendingNotification];
-const STORE_MODELS = [StoreItem, StockAllocation, StockMovement, StockOperationRequest, StockItemHistory, SupplyLedger, SerialReservation, Counter, MachineCategory, StoreSettings, PartAssignment, StoreImportBatch, MigrationException];
 // Supply posts inside transactions and relies on unique indexes (one movement per line,
 // one obligation per line, one live request per receipt): they must exist before the first request.
 import MachineAssignment from "./models/MachineAssignment.js";
@@ -61,22 +45,15 @@ const SUPPLY_MODELS = [SupplyReminderSettings, MachineAssignment, Supply, Supply
 connectDB()
   .then(() => Promise.all(SUPPLY_MODELS.map((m) => m.createCollection().catch(() => {}).then(() => m.init().catch((e) => console.error("[supply indexes]", e.message))))))
   .then(() =>
-    Promise.all([
-      ...SCHEDULE_MODELS.map((m) => m.createCollection().catch(() => {}).then(() => m.syncIndexes().catch((e) => console.error("[schedule indexes]", e.message)))),
-      // Store startup is additive: create required indexes without dropping any
-      // pre-existing application indexes that may not be declared in these schemas.
-      ...STORE_MODELS.map((m) => m.createCollection().catch(() => {}).then(() => m.createIndexes().catch((e) => console.error("[store indexes]", e.message)))),
-    ])
+    Promise.all(SCHEDULE_MODELS.map((m) => m.createCollection().catch(() => {}).then(() => m.syncIndexes().catch((e) => console.error("[indexes]", e.message)))))
   )
-  .then(ensureMachineCategories) // FSR-STO-028: machine master data (seeds an empty table, then loads the live catalogue)
-  .then(ensureSerialCounters) // shared per-machine sequences, initialized before any Store write
   .then(async () => {
     // NFSR-SCH-001: Schedule saves are atomic only on a replica set (or Atlas). Say so
     // loudly instead of silently falling back to the slower undo-based path.
     try {
       const hello = await mongoose.connection.db.admin().command({ hello: 1 });
       if (!hello.setName && hello.msg !== "isdbgrid") {
-        console.warn("[schedules/store] WARNING: MongoDB is not a replica set. Schedule corrections, stock transfers/adjustments/receipts, and Supply borrowing use multi-document atomic workflows; a replica set (a one-node replica set is fine) is required in production for crash-safe atomicity.");
+        console.warn("[schedules] WARNING: MongoDB is not a replica set, so Schedule corrections cannot use transactions. Use a replica set (a one-node replica set is fine) in production.");
       }
     } catch { /* not worth stopping the server for */ }
   })
