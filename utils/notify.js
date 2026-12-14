@@ -22,6 +22,8 @@ export const buildItems = (recipients, payload) => {
   return unique.map((recipient) => ({
     recipient, event, dedupeKey: String(dedupeKey), schedule: scheduleId,
     title: pick(payload.title, recipient), message: pick(payload.message, recipient), type,
+    type: payload.type ?? "schedule", recipient, event, dedupeKey: String(dedupeKey), schedule: scheduleId,
+    title: pick(payload.title, recipient), message: pick(payload.message, recipient),
     link: link ?? (scheduleId ? `/schedule?task=${scheduleId}` : "/schedule"),
     public: !!pick(payload.public, recipient),
   }));

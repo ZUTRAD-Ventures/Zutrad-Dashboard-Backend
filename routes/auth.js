@@ -410,6 +410,9 @@ router.patch("/users/:id/permissions", verifyToken, requireAdmin, async (req, re
     const scheduleGrants = (list) => (list || []).filter((p) => p.startsWith("schedule:") || p === "reportExport" || SUPERADMIN_ONLY_GRANTS.includes(p)).sort().join("|");
     if (scheduleGrants(target.permissions) !== scheduleGrants(permissions) && req.userRole !== "superadmin") {
       return res.status(403).json({ message: "Only a Super Admin can grant or remove Schedule import/export, Report export and Store import/export permission." });
+    const scheduleGrants = (list) => (list || []).filter((p) => p.startsWith("schedule:") || p.startsWith("supply:") || p === "reportExport").sort().join("|");
+    if (scheduleGrants(target.permissions) !== scheduleGrants(permissions) && req.userRole !== "superadmin") {
+      return res.status(403).json({ message: "Only a Super Admin can grant or remove Schedule, Supply and Report special permissions." });
     }
 
     const user = await User.findByIdAndUpdate(

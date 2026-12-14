@@ -13,6 +13,7 @@ export const OUTBOX_MAX_ATTEMPTS = 8;
 
 const ItemSchema = new mongoose.Schema(
   {
+    type: { type: String, enum: ["schedule", "supply"], default: "schedule" },
     recipient: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
     event: { type: String, required: true },
     dedupeKey: { type: String, required: true },

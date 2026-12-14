@@ -30,6 +30,8 @@ const ClientSchema = new mongoose.Schema(
     address: { type: String, trim: true },
     // Existing clients remain active unless explicitly deactivated. Store
     // allocations may only target clients whose isActive flag is not false.
+    // FSR-SUP-003: only an active client can receive a supply. Records created
+    // before this field existed count as active (the check is `!== false`).
     isActive: { type: Boolean, default: true },
     machines: { type: [MachineSchema], default: [] },
   },

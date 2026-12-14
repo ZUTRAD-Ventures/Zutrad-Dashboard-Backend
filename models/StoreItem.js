@@ -4,6 +4,7 @@ import { normalizeSerial, normalizeStockCode } from "../utils/normalize.js";
 import { MACHINE_TYPES, canonicalMachine, isActiveMachineName } from "../utils/machineCatalog.js";
 import { checkSerialForMachine, SerialError } from "../utils/serialFormat.js";
 import { FIELD_LIMITS, ITEM_TYPES, PART_CLASSIFICATIONS } from "../config/storePolicy.js";
+import { ITEM_TYPES, DEFAULT_ITEM_TYPE, itemTypeKeys } from "./itemTypes.js";
 
 // Re-exported so existing imports keep working. MACHINE_TYPES is the live list of
 // ACTIVE categories (machine master data, FSR-STO-028), not a fixed enum.
@@ -42,6 +43,14 @@ const storeItemSchema = new mongoose.Schema({
     validate: {
       validator(value) { return !this.isNew || isActiveMachineName(value); },
       message: (props) => `${props.value} is not an active machine type.`,
+    itemType: { type: String, enum: itemTypeKeys, default: DEFAULT_ITEM_TYPE },
+    machinePart: { type: String, required: true, trim: true },
+    machine: {
+      type: String,
+      required: true,
+      enum: MACHINE_TYPES,
+      set: canonicalMachine,
+      get: canonicalMachine,
     },
   },
   // Stable machine id (FSR-STO-021, 028). Unset only for records created before the
@@ -129,6 +138,12 @@ storeItemSchema.pre(["updateOne", "updateMany", "findOneAndUpdate", "replaceOne"
 
 storeItemSchema.index({ stockCodeKey: 1 }, { unique: true, sparse: true, name: "uniq_store_stock_code" });
 storeItemSchema.index({ machineCategory: 1, isActive: 1 });
+// Consumables never carry a part number (FSR-SUP-035).
+storeItemSchema.pre("validate", function clearPartNumber() {
+  if (ITEM_TYPES[this.itemType]?.hasPartNumber === false) this.partNumber = "";
+});
+
+// Short reference number (ST-0001). The serialNumber stays the part's own S/N.
 storeItemSchema.plugin(refNumberPlugin, { name: "store", prefix: "ST" });
 
 export default mongoose.models.StoreItem || mongoose.model("StoreItem", storeItemSchema);

@@ -1,3 +1,4 @@
+import MachineAssignment from "../models/MachineAssignment.js";
 import express from "express";
 import StoreItem, { PART_CLASSIFICATIONS } from "../models/StoreItem.js";
 import StockAllocation from "../models/StockAllocation.js";
@@ -34,6 +35,10 @@ import { refreshCatalogIfStale } from "../services/machineCategories.js";
 import importRouter from "./storeImport.js";
 import assignRouter from "./storeAssign.js";
 import adminRouter from "./storeAdmin.js";
+import { recordManualMovement } from "../services/supply/stock.js";
+import { ITEM_TYPES, itemTypeKeys, itemTypeOf, DEFAULT_ITEM_TYPE, lowStockThreshold } from "../models/itemTypes.js";
+import { exactCI, isObjectIdString } from "../utils/normalize.js";
+import { verifyToken, requirePermission, requireSuperAdmin } from "../middleware/auth.js";
 
 const router = express.Router();
 const isPositiveInteger = (value) => Number.isSafeInteger(value) && value > 0;
@@ -76,6 +81,8 @@ router.get("/", verifyToken, async (req, res) => {
       rows = rows.filter((row) => String(row.serialNumber || "").toUpperCase() === serial);
     }
     res.json(rows);
+    const items = await populateClient(StoreItem.find().sort({ createdAt: -1 }));
+    res.json(items.map(i=>({...i.toJSON(),lowStockThreshold:lowStockThreshold(i.itemType)})));
   } catch (err) {
     console.error("[store GET]", err);
     res.status(500).json({ message: "Unable to load Store inventory." });
@@ -117,6 +124,31 @@ router.get("/export", verifyToken, requireCapability("export", "You do not have 
     res.setHeader("Content-Type", "text/csv; charset=utf-8");
     res.setHeader("Content-Disposition", `attachment; filename="store-inventory-${new Date().toISOString().slice(0, 10)}.csv"`);
     res.send("\ufeff" + toCsv(header, body));
+    const { serialNumber, partNumber, machinePart, machine, quantity, clientId, itemType } = req.body;
+    if (!serialNumber || !machinePart || !machine || quantity === undefined) {
+      return res.status(400).json({ message: "Serial number, description, machine and quantity are required." });
+    }
+    const duplicate = await StoreItem.findOne({ serialNumber: exactCI(serialNumber) });
+    if (duplicate) {
+      return res.status(409).json({ message: "A part with this serial number already exists." });
+    }
+    let client = null;
+    try {
+      client = await resolveClientId(clientId);
+    } catch (clientErr) {
+      return res.status(400).json({ message: clientErr.message });
+    }
+    const item = await StoreItem.create({
+      serialNumber,
+      itemType: itemType || DEFAULT_ITEM_TYPE,
+      partNumber: typeof partNumber === "string" ? partNumber : "",
+      machinePart,
+      machine,
+      quantity: Number(quantity),
+      client,
+    });
+    await recordManualMovement({ itemId: item._id, serialNumber: item.serialNumber, delta: item.quantity, balanceAfter: item.quantity, userId: req.userId });
+    res.status(201).json(await populateClient(StoreItem.findById(item._id)));
   } catch (err) {
     console.error("[store GET /export]", err);
     res.status(500).json({ message: "Unable to export Store inventory." });
@@ -221,6 +253,14 @@ router.patch("/requests/:id/approve", verifyToken, requireAdmin, async (req, res
       const opts = sessionOptions(session);
       const movementIds = [];
       let newItem = null;
+      const itemType = String(it.itemType ?? "").trim().toLowerCase() || DEFAULT_ITEM_TYPE;
+      if (!itemTypeKeys.includes(itemType)) return res.status(400).json({ message: `${label}: item type must be one of ${itemTypeKeys.join(", ")}.` });
+
+      const rawQty = it.quantity;
+      const quantity = typeof rawQty === "number" || (typeof rawQty === "string" && rawQty.trim() !== "") ? Number(rawQty) : NaN;
+      if (!Number.isFinite(quantity) || quantity < 0) {
+        return res.status(400).json({ message: `${label}: quantity must be 0 or more.` });
+      }
 
       if (request.type === "transfer") {
         const source = await getAllocation(request.sourceAllocation, session);
@@ -281,6 +321,8 @@ router.patch("/requests/:id/approve", verifyToken, requireAdmin, async (req, res
     res.status(err.status || 500).json({ message: err.message, ...(err.code && typeof err.code === "string" ? { code: err.code } : {}), ...(err.blockers ? { blockers: err.blockers } : {}) });
   }
 });
+      rows.push({ serialNumber, itemType, partNumber, machinePart, machine, quantity, client });
+    }
 
 router.patch("/requests/:id/reject", verifyToken, requireAdmin, async (req, res) => {
   try {
@@ -333,6 +375,21 @@ router.post("/receipts", verifyToken, requirePermission("store"), async (req, re
     });
     reconcileLowStock([result.allocationId]).catch((e) => console.error("[low stock]", e.message));
     res.status(201).json({ row: result.row, movementId: result.movementId });
+    try {
+      const created = await StoreItem.insertMany(rows, { ordered: true });
+      await StoreItem.populate(created, { path: "client", select: "companyName" });
+      for (const c of created) await recordManualMovement({ itemId: c._id, serialNumber: c.serialNumber, delta: c.quantity, balanceAfter: c.quantity, userId: req.userId });
+      res.status(201).json({ created });
+    } catch (err) {
+      // Lost a race with another save. Remove anything this request managed to
+      // insert so the chunk stays all-or-nothing.
+      const insertedIds = Object.values(err.insertedIds || {});
+      if (insertedIds.length) await StoreItem.deleteMany({ _id: { $in: insertedIds } }).catch(() => {});
+      if (err.code === 11000) {
+        return res.status(409).json({ message: "A part with one of these serial numbers already exists. Nothing was saved." });
+      }
+      throw err;
+    }
   } catch (err) {
     const duplicate = err.code === 11000 || err.code === "DUPLICATE_RECEIPT_REFERENCE";
     res.status(err.status || (duplicate ? 409 : 400)).json({ message: duplicate ? "This receipt reference has already been used." : err.message, ...(duplicate ? { code: "DUPLICATE_RECEIPT_REFERENCE" } : typeof err.code === "string" ? { code: err.code } : {}) });
@@ -428,6 +485,22 @@ router.post("/:id/restore", verifyToken, requireSuperAdmin, async (req, res) => 
     const item = await runAtomic(async (session, undo) => restoreItem({ itemId: req.params.id, userId: req.userId }, session, undo));
     res.json({ itemId: item._id, archived: false, serialNumber: item.serialNumber });
   } catch (err) { sendError(res, err, 409); }
+    if (!Number.isFinite(delta)) return res.status(400).json({ message: "delta must be a finite number." });
+    // ONE conditional step in the database (was read, add, save): a Supply approval that lands at the
+    // same moment can no longer be overwritten by a stale copy. The result is clamped at 0 as before.
+    const before = await StoreItem.findOneAndUpdate(
+      { _id: req.params.id },
+      [{ $set: { quantity: { $max: [0, { $add: ["$quantity", delta] }] } } }],
+      { returnDocument: "before" }
+    );
+    if (!before) return res.status(404).json({ message: "Item not found." });
+    const balanceAfter = Math.max(0, before.quantity + delta);
+    await recordManualMovement({ itemId: before._id, serialNumber: before.serialNumber, delta: balanceAfter - before.quantity, balanceAfter, userId: req.userId });
+    const item = await StoreItem.findById(before._id).populate("client", "companyName");
+    res.json({...item.toJSON(),lowStockThreshold:lowStockThreshold(item.itemType)});
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 // ── GET /store/:id - details (FSR-STO-011) ───────────────────────────────────
@@ -457,6 +530,30 @@ router.get("/:id", verifyToken, requirePermission("store"), async (req, res) => 
       allocations: rows, assignedMachines: rows.flatMap((r) => r.assignedMachines.map((a) => ({ ...a, allocationId: r.allocationId }))),
     });
   } catch (err) { sendError(res, err); }
+    // Query updates skip the model hook, so keep consumables free of part numbers here.
+    const current = await StoreItem.findById(req.params.id).select("itemType quantity").lean();
+    if (!current) return res.status(404).json({ message: "Item not found." });
+    const changes = { ...req.body };
+    if (await MachineAssignment.exists({ storeItem: req.params.id })) {
+      const protectedKeys = ["serialNumber", "partNumber", "machinePart", "itemType", "machine"];
+      const original = await StoreItem.findById(req.params.id).lean();
+      if (Object.keys(changes).some(k => k.startsWith("$")) || protectedKeys.some(k => k in changes && String(changes[k] ?? "") !== String(original[k] ?? ""))) return res.status(409).json({ message: "Assigned machine parts cannot have their identity changed." });
+    }
+    if (ITEM_TYPES[itemTypeOf(changes.itemType || current.itemType)]?.hasPartNumber === false) changes.partNumber = "";
+
+    const item = await populateClient(
+      StoreItem.findByIdAndUpdate(req.params.id, changes, {
+        new: true,
+        runValidators: true,
+      })
+    );
+    if (!item) return res.status(404).json({ message: "Item not found." });
+    const delta = item.quantity - (current.quantity ?? item.quantity);
+    await recordManualMovement({ itemId: item._id, serialNumber: item.serialNumber, delta, balanceAfter: item.quantity, userId: req.userId });
+    res.json({...item.toJSON(),lowStockThreshold:lowStockThreshold(item.itemType)});
+  } catch (err) {
+    res.status(400).json({ message: err.message });
+  }
 });
 
 // ── GET /store/:id/history - unified timeline (FSR-STO-027, 059) ─────────────
@@ -512,6 +609,13 @@ router.delete("/:id", verifyToken, requireSuperAdmin, async (req, res) => {
     await StoreItem.deleteOne({ _id: item._id });
     res.json({ message: "Empty stock item deleted." });
   } catch (err) { res.status(err.status || 500).json({ message: err.message }); }
+    if (await MachineAssignment.exists({ storeItem: req.params.id })) return res.status(409).json({ message: "This item is referenced by installed machine stock. Resolve the assignment before deleting it." });
+    const item = await StoreItem.findByIdAndDelete(req.params.id);
+    if (!item) return res.status(404).json({ message: "Item not found." });
+    res.json({ message: "Item deleted." });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 export default router;

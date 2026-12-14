@@ -428,7 +428,7 @@ router.get("/notifications", async (req, res) => {
     const items = rows.map((r) => {
       const assignee = r.schedule ? assigneeOf.get(String(r.schedule)) : undefined;
       const allowed = !r.schedule || (assignee !== undefined && (admin || assignee === req.actor.id));
-      const base = { _id: r._id, type: r.type, event: r.event, createdAt: r.createdAt, read: !!r.readAt, readAt: r.readAt };
+      const base = { _id: r._id, type: r.type, event: r.event, ...(r.event === "store_low_stock" ? { allocationId: r.dedupeKey.split(":").at(-1) } : {}), createdAt: r.createdAt, read: !!r.readAt, readAt: r.readAt };
       if (allowed) return { ...base, title: r.title, message: r.message, link: r.link, restricted: false };
       if (r.public) return { ...base, title: r.title, message: r.message, link: "", restricted: true };
       return {
