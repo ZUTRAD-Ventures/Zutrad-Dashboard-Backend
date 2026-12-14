@@ -13,7 +13,7 @@ const AttachmentSchema = new mongoose.Schema(
     mimetype:   { type: String, default: null },
     size:       { type: Number, default: null },
     scanStatus: {type:String,enum:["pending","clean","infected","failed"],default:"pending"},
-    removedAt: {type:Date,default:null}, removedBy: {type:mongoose.Schema.Types.ObjectId,default:null}, removalReason: String, legalHold: {type:Boolean,default:false},
+    removedAt: {type:Date,default:null}, removedBy: {type:mongoose.Schema.Types.ObjectId,default:null}, removalReason: String, retentionUntil:Date, legalHold: {type:Boolean,default:false},
   },
   { _id: false }
 );
@@ -24,15 +24,17 @@ const AttachmentSchema = new mongoose.Schema(
 // the Store row is edited later.
 const LineSchema = new mongoose.Schema({
   storeItem:    { type: mongoose.Schema.Types.ObjectId, ref: "StoreItem", required: true },
+  // Immutable source allocation; old lines are backfilled in the migration, not guessed here.
+  storeAllocation: { type: mongoose.Schema.Types.ObjectId, ref: "StockAllocation" },
   itemType:     { type: String, enum: itemTypeKeys, default: DEFAULT_ITEM_TYPE },
   serialNumber: { type: String, required: true },
   partNumber:   { type: String, default: "" },        // always blank for consumables (FSR-SUP-035)
   stockCode:    { type: String, default: "" },        // the Store reference (ST-0001) at request time (FSR-SUP-033)
   goodsSupplied:{ type: String, required: true },     // the item's description at request time
   machine:      { type: String, default: "" },
-  quantity:     { type: Number, required: true, min: 1 },
+  quantity:     { type: Number, required: true, min: 1, validate: Number.isSafeInteger },
   sourceKind: { type: String, enum: ["general_stock", "own_allocation", "other_client", "machine"] },
-  machineAssignment: { type: mongoose.Schema.Types.ObjectId, ref: "MachineAssignment", default: null },
+  machineAssignment: { type: mongoose.Schema.Types.ObjectId, ref: "PartAssignment", default: null },
   sourceMachineId: { type: mongoose.Schema.Types.ObjectId, default: null },
   sourceMachineSerial: { type: String, default: "" },
   impactAssessment: { type: String, trim: true, maxlength: 500, default: "" },
@@ -63,7 +65,7 @@ export const LINE_STATE_FIELDS = Object.freeze(["status", "postedAt", "movement"
 //   reversed          every line reversed (a partly reversed entry stays "posted";
 //                     its lines say which are reversed)
 // Entries saved before approvals existed have no status and count as posted.
-export const ENTRY_STATUSES = ["pending_approval", "rejected", "withdrawn", "posted", "reversed"];
+export const ENTRY_STATUSES = ["pending_approval", "rejected", "withdrawn", "expired", "posted", "reversed"];
 export const UNPOSTED_STATUSES = ["rejected", "withdrawn"]; // the only entries that may be hard-deleted
 
 const ref = (name) => ({ type: mongoose.Schema.Types.ObjectId, ref: name, default: null });
@@ -98,16 +100,35 @@ const SupplySchema = new mongoose.Schema(
     replacedBy:        ref("Supply"),
 
     // ── legacy single-line fields (entries created before lines existed) ──
+    legacyCutover: { type: mongoose.Schema.Types.Mixed, immutable: true },
+    partNumber: { type: String, trim: true },
     goodsSupplied: { type: String, trim: true },
     serialNumber:  { type: String, trim: true },
     quantity:      { type: Number, min: 1 },
     storeItem:     { type: mongoose.Schema.Types.ObjectId, ref: "StoreItem", default: null },
+    // Flat allocation reference from the Store branch is retained for historical entries.
+    storeAllocation: { type: mongoose.Schema.Types.ObjectId, ref: "StockAllocation", default: null },
     takenFrom:     { type: mongoose.Schema.Types.ObjectId, ref: "Client", default: null },
     transferNote:  { type: String, trim: true, maxlength: 500, default: "" },
   },
   { timestamps: true }
 );
 
+// New requests must use the unified allocation model. Existing flat/line records
+// remain readable and are converted only by an audited migration.
+SupplySchema.pre("validate", function () {
+  if (!this.isNew) return;
+  if (this.legacyCutover) this.invalidate("legacyCutover", "Only the reviewed offline migration may mark historical entries.");
+  if (!this.lines?.length) this.invalidate("lines", "New supplies require at least one line.");
+  if (this.status !== "pending_approval") this.invalidate("status", "New supplies must await independent approval.");
+  for (const [i, line] of (this.lines ?? []).entries()) {
+    if (!line.sourceKind) this.invalidate(`lines.${i}.sourceKind`, "A source kind is required.");
+    if (line.itemType === "consumable" && line.partNumber) this.invalidate(`lines.${i}.partNumber`, "Consumables cannot have a part number.");
+    if (!line.storeAllocation) this.invalidate(`lines.${i}.storeAllocation`, "A source allocation is required.");
+    if (line.status !== "pending") this.invalidate(`lines.${i}.status`, "New lines must await approval.");
+    if (line.sourceKind === "machine" && !line.machineAssignment) this.invalidate(`lines.${i}.machineAssignment`, "An assigned machine part is required.");
+  }
+});
 SupplySchema.index({ createdAt: -1 });
 SupplySchema.index({ "lines._id": 1 });
 SupplySchema.index({ replaces: 1 }, { unique: true, partialFilterExpression: { replacementActive: true } });
@@ -119,7 +140,7 @@ SupplySchema.index({ replaces: 1 }, { unique: true, partialFilterExpression: { r
 // collection on purpose, like utils/audit.js; nothing else may.)
 const PROTECTED_ENTRY = [
   "client", "supplyDate", "supplyDateKey", "backdateReason", "user", "attachments", "replaces",
-  "goodsSupplied", "serialNumber", "quantity", "storeItem", "takenFrom", "transferNote",
+  "legacyCutover", "partNumber", "goodsSupplied", "serialNumber", "quantity", "storeItem", "storeAllocation", "takenFrom", "transferNote",
 ];
 export const LOCKED_MESSAGE = "Supply details cannot be edited. Reverse the entry and log a replacement.";
 

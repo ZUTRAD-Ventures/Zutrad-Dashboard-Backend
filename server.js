@@ -1,6 +1,7 @@
+import "dotenv/config";
 import express from "express";
 import cors from "cors";
-import dotenv from "dotenv";
+import { prepareIndexes } from "./utils/startupIndexes.js";
 import connectDB from "./config/db.js";
 import authRoutes from "./routes/auth.js";
 import clientRoutes from "./routes/client.js";
@@ -25,45 +26,60 @@ import ScheduleSettings from "./models/ScheduleSettings.js";
 import Notification from "./models/Notification.js";
 import ScheduleAudit from "./models/ScheduleAudit.js";
 import PendingNotification from "./models/PendingNotification.js";
+import StockAllocation from "./models/StockAllocation.js";
+import StockMovement from "./models/StockMovement.js";
+import StockOperationRequest from "./models/StockOperationRequest.js";
+import StockItemHistory from "./models/StockItemHistory.js";
+import StoreItem from "./models/StoreItem.js";
+import SupplyLedger from "./models/SupplyLedger.js";
+import SerialReservation from "./models/SerialReservation.js";
+import Counter from "./models/Counter.js";
+import MachineCategory from "./models/MachineCategory.js";
+import StoreSettings from "./models/StoreSettings.js";
+import PartAssignment from "./models/PartAssignment.js";
+import StoreImportBatch from "./models/StoreImportBatch.js";
+import MigrationException from "./models/MigrationException.js";
+import { ensureMachineCategories } from "./services/machineCategories.js";
+import { ensureSerialCounters } from "./utils/serial.js";
 import mongoose from "mongoose";
 import Supply from "./models/Supply.js";
-import SupplyLedger from "./models/SupplyLedger.js";
 import SupplyApproval from "./models/SupplyApproval.js";
 import Obligation from "./models/Obligation.js";
-import StockMovement from "./models/StockMovement.js";
 import AccountingPeriod from "./models/AccountingPeriod.js";
 import "./services/supply/index.js"; // registers every kind of Supply request
-dotenv.config();
+
 // Make sure the collections and indexes exist up front: MongoDB transactions
 // (used for atomic corrections and imports) cannot create collections on older servers.
 const SCHEDULE_MODELS = [ScheduleHistory, ScheduleCorrection, ScheduleCancellation, ScheduleSettings, Notification, BusinessCalendar, ScheduleExportLog, ScheduleAudit, PendingNotification];
-// Supply posts inside transactions and relies on unique indexes (one movement per line,
-// one obligation per line, one live request per receipt): they must exist before the first request.
-import MachineAssignment from "./models/MachineAssignment.js";
+// Both modules share StockMovement and SupplyLedger: initialize each only once.
+import {initializeSerialMigrationGate} from "./services/migration.js";
+import SupplyImportBatch from "./models/SupplyImportBatch.js";
 import SupplyReminderSettings from "./models/SupplyReminderSettings.js";
-const SUPPLY_MODELS = [SupplyReminderSettings, MachineAssignment, Supply, SupplyLedger, SupplyApproval, Obligation, StockMovement, AccountingPeriod];
-connectDB()
-  .then(() => Promise.all(SUPPLY_MODELS.map((m) => m.createCollection().catch(() => {}).then(() => m.init().catch((e) => console.error("[supply indexes]", e.message))))))
-  .then(() =>
-    Promise.all(SCHEDULE_MODELS.map((m) => m.createCollection().catch(() => {}).then(() => m.syncIndexes().catch((e) => console.error("[indexes]", e.message)))))
-  )
-  .then(async () => {
-    // NFSR-SCH-001: Schedule saves are atomic only on a replica set (or Atlas). Say so
-    // loudly instead of silently falling back to the slower undo-based path.
-    try {
-      const hello = await mongoose.connection.db.admin().command({ hello: 1 });
-      if (!hello.setName && hello.msg !== "isdbgrid") {
-        console.warn("[schedules] WARNING: MongoDB is not a replica set, so Schedule corrections cannot use transactions. Use a replica set (a one-node replica set is fine) in production.");
-      }
-    } catch { /* not worth stopping the server for */ }
-  })
-  .then(loadCalendar) // the shared business calendar (timezone, working days, holidays)
-  .then(() => {
-    startSupplyJobs();
-    startScheduleJobs(); // every minute: overdue reminders + notification retries; archive at least hourly
-    startEndOfDayAlerts(); // 16:30 / 17:00 style alerts (every minute, deduplicated)
-    startReportArchiver(); // archives Approved / Rejected / Withdrawn reports after 90 days (was never started before)
-  });
+const STOCK_MODELS = [StoreItem, StockAllocation, StockMovement, StockOperationRequest, StockItemHistory, SupplyLedger, SerialReservation, Counter, MachineCategory, StoreSettings, PartAssignment, StoreImportBatch, MigrationException, SupplyReminderSettings, SupplyImportBatch, Supply, SupplyApproval, Obligation, AccountingPeriod];
+
+async function start() {
+  await connectDB();
+  await prepareIndexes({ scheduleModels: SCHEDULE_MODELS, stockModels: STOCK_MODELS });
+  await ensureMachineCategories();
+  await ensureSerialCounters();
+  await initializeSerialMigrationGate();
+  // NFSR-SCH-001: Schedule saves are atomic only on a replica set (or Atlas). Say so
+  // loudly instead of silently falling back to the slower undo-based path.
+  try {
+    const hello = await mongoose.connection.db.admin().command({ hello: 1 });
+    if (!hello.setName && hello.msg !== "isdbgrid") {
+      console.warn("[schedules/store] WARNING: MongoDB is not a replica set. Schedule corrections, stock transfers/adjustments/receipts, and Supply borrowing use multi-document atomic workflows; a replica set (a one-node replica set is fine) is required in production for crash-safe atomicity.");
+    }
+  } catch { /* not worth stopping the server for */ }
+  await loadCalendar();
+  startSupplyJobs();
+  startScheduleJobs();
+  startEndOfDayAlerts();
+  startReportArchiver();
+  app.listen(process.env.PORT || 5000, () =>
+    console.log(`Server running on port ${process.env.PORT || 5000}`)
+  );
+}
 const app = express();
 app.disable("x-powered-by");
 // Behind a TLS-terminating proxy (nginx, a load balancer, Render, ...) set
@@ -88,6 +104,8 @@ app.use("/reports", reportRoutes);
 app.use("/supply", supplyRoutes);
 app.use("/calendar", calendarRoutes);
 app.use("/schedules", scheduleRoutes);
-app.listen(process.env.PORT || 5000, () =>
-  console.log(`Server running on port ${process.env.PORT || 5000}`)
-);
+// Do not accept requests until required collections, indexes and master data exist.
+start().catch((error) => {
+  console.error("[startup]", error.message);
+  process.exit(1);
+});

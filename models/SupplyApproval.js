@@ -15,13 +15,14 @@ const SupplyApprovalSchema = new mongoose.Schema(
   {
     kind: { type: String, enum: Object.values(REQUEST_KINDS), required: true, index: true },
     // withdrawn = taken back by the person who asked, before anyone decided
-    status: { type: String, enum: ["pending", "approved", "rejected", "withdrawn"], default: "pending", index: true },
+    status: { type: String, enum: ["pending", "approved", "rejected", "withdrawn", "expired"], default: "pending", index: true },
     // What is being changed: the Supply entry, the Obligation or the ledger row
     subject: { type: mongoose.Schema.Types.ObjectId, required: true, index: true },
     payload: { type: mongoose.Schema.Types.Mixed, default: {} }, // validated per kind, never trusted again without a re-check
     reason: { type: String, trim: true, maxlength: 500, default: "" },
     evidence: { type: [EvidenceSchema], default: [] },
     requestedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
+    expiresAt: {type:Date,index:true},
     decidedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
     decidedAt: { type: Date, default: null },
     decisionNote: { type: String, trim: true, maxlength: 500, default: "" },

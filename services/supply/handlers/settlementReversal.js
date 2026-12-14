@@ -4,10 +4,12 @@ import Obligation from "../../../models/Obligation.js";
 import SupplyLedger from "../../../models/SupplyLedger.js";
 import SupplyApproval from "../../../models/SupplyApproval.js";
 import StockMovement from "../../../models/StockMovement.js";
-import StoreItem from "../../../models/StoreItem.js";
+import mongoose from "mongoose";
+import {requireStockTransaction,sameId} from "../allocationContract.js";
+import {enqueueLowStock} from "../lowStock.js";
 import { isObjectIdString } from "../../../utils/normalize.js";
 import { REQUEST_KINDS, fail, needText } from "../../../utils/supplyRules.js";
-import { inSession, insertOne, so, assertPostingPeriodOpen } from "../context.js";
+import { inSession, insertOne, so, assertPostingPeriodOpen, loadAllocationSource } from "../context.js";
 import { loadMachineSource, requireMachineTransaction } from "../machine.js";
 import { moveStock } from "../stock.js";
 
@@ -16,22 +18,16 @@ const asBool = (v) => v === true || v === "true";
 // The inverse of every movement the settlement made, newest first.
 const inverseOf = async (ctx, row) => {
   const moves = await inSession(StockMovement.find({ _id: { $in: row.movements } }).sort({ seq: -1 }).lean(), ctx);
-  if (!moves.length) throw fail(422, "NO_MOVEMENT", "This settlement has no recorded stock movement to reverse.");
+  if (!moves.length || moves.length!==row.movements.length || !row.sourceAllocation || moves.some(m=>!m.allocation||!sameId(m.obligation,row.obligation)||!sameId(m.approval,row.approval)||!sameId(m.item,m.storeItem)||m.delta!==m.quantityChange||!['repayment_receipt_in','repayment_transfer_out','repayment_transfer_in'].includes(m.kind))) throw fail(409,"MOVEMENT_RECONCILIATION_REQUIRED","Settlement movements must be complete and reconciled.");
+  const credits=moves.filter(m=>m.delta>0),debits=moves.filter(m=>m.delta<0);
+  if(credits.length!==1||credits[0].delta!==row.qtyChange||!sameId(credits[0].allocation,row.sourceAllocation)||!sameId(credits[0].machineAssignment,row.machineAssignment)|| (row.sourceKind==='external_receipt'?debits.length!==0:debits.length!==1||debits[0].delta!==-row.qtyChange||!credits[0].pairId||!sameId(credits[0].pairId,debits[0].pairId)))throw fail(409,"MOVEMENT_RECONCILIATION_REQUIRED","Settlement movements do not balance.");
   return moves;
 };
-
-// Every unit the inverse would take out must be there right now.
-const checkEnoughStock = async (ctx, moves) => {
-  const need = new Map();
-  for (const m of moves) if (m.delta > 0 && m.machineAssignment) {
-    const { assignment } = await loadMachineSource(ctx, m.machineAssignment);
-    if (assignment.quantity < m.delta) throw fail(422, "INSUFFICIENT_MACHINE_STOCK", "Not enough assigned stock to reverse repayment.");
-  }
-  for (const m of moves) if (m.delta > 0 && !m.machineAssignment) need.set(String(m.storeItem), (need.get(String(m.storeItem)) ?? 0) + m.delta);
-  for (const [id, qty] of need) {
-    const item = await inSession(StoreItem.findById(id).select("quantity serialNumber").lean(), ctx);
-    if (!item) throw fail(409, "PART_MISSING", "A part involved in this settlement no longer exists.");
-    if (item.quantity < qty) throw fail(422, "INSUFFICIENT_STOCK", `Not enough stock of ${item.serialNumber} to reverse this: ${item.quantity} available, ${qty} needed.`, { available: item.quantity });
+const checkEnoughStock = async (ctx,moves)=>{
+  for(const m of moves){
+    const source=m.machineAssignment?await loadMachineSource(ctx,m.machineAssignment,{allocationId:m.allocation,itemId:m.item}):await loadAllocationSource(ctx,m.allocation,m.item);
+    const available=m.machineAssignment?source.assignment.quantity:source.allocation.quantity;
+    if(m.delta>0&&available<m.delta)throw fail(422,"INSUFFICIENT_STOCK","Not enough stock to reverse settlement.",{available});
   }
 };
 
@@ -62,16 +58,19 @@ export const settlementReversalHandler = {
   },
 
   async approve(ctx, approval) {
+    requireStockTransaction(ctx);
     await assertPostingPeriodOpen(ctx);
     const row = await inSession(SupplyLedger.findById(approval.subject), ctx);
-    if (!row) throw fail(409, "NOT_FOUND", "The settlement no longer exists.");
+    if (!row || row.type!=="settled") throw fail(409, "NOT_FOUND", "The settlement no longer exists.");
     if (await inSession(SupplyLedger.exists({ reverses: row._id }), ctx)) throw fail(409, "ALREADY_REVERSED", "This settlement has already been reversed.");
     if (row.machineAssignment) requireMachineTransaction(ctx);
     const q = row.qtyChange;
+    const originals=await inverseOf(ctx,row);
+    await checkEnoughStock(ctx,originals);
 
     // debt goes back up, never above the original quantity and never on a reversed borrow
     const ob = await Obligation.collection.findOneAndUpdate(
-      { _id: row.obligation, status: { $in: ["open", "settled"] }, $expr: { $lte: [{ $add: ["$outstanding", q] }, "$quantity"] } },
+      { _id: row.obligation,sourceAllocation:row.sourceAllocation,status: { $in: ["open", "settled"] }, $expr: { $lte: [{ $add: ["$outstanding", q] }, "$quantity"] } },
       [{ $set: { outstanding: { $add: ["$outstanding", q] }, status: "open", updatedAt: ctx.postedAt } }],
       { returnDocument: "before", ...so(ctx) }
     );
@@ -79,14 +78,15 @@ export const settlementReversalHandler = {
     if (ctx.undo) ctx.undo.push(() => Obligation.collection.updateOne({ _id: ob._id }, { $set: { outstanding: ob.outstanding, status: ob.status } }));
 
     const created = [];
-    for (const m of await inverseOf(ctx, row)) {
+    const pair=originals.length===2?{pairId:new mongoose.Types.ObjectId(),sourceAllocation:originals.find(m=>m.delta>0).allocation,destinationAllocation:originals.find(m=>m.delta<0).allocation}:{};
+    for (const m of originals) {
       created.push(await moveStock(ctx, {
-        itemId: m.storeItem, machineAssignment: m.machineAssignment, delta: -m.delta, kind: m.delta > 0 ? "settlement_reversal_out" : "settlement_reversal_in",
+        ...pair,allocationId:m.allocation,itemId: m.storeItem,reversesMovement:m._id,machineAssignment: m.machineAssignment, delta: -m.delta, kind: m.delta > 0 ? "settlement_reversal_out" : "settlement_reversal_in",
         approval: approval._id, supply: m.supply, line: m.supplyLine, obligation: row.obligation,
       }));
     }
     const rev = await insertOne(SupplyLedger, {
-      machineAssignment: row.machineAssignment, sourceMachineSerial: row.sourceMachineSerial, client: row.client, serialNumber: row.serialNumber, goodsSupplied: row.goodsSupplied, qtyChange: -q, type: "settlement_reversed",
+      sourceAllocation:row.sourceAllocation,machineAssignment: row.machineAssignment, sourceMachineSerial: row.sourceMachineSerial, client: row.client, serialNumber: row.serialNumber, goodsSupplied: row.goodsSupplied, qtyChange: -q, type: "settlement_reversed",
       relatedSupply: row.relatedSupply, relatedLine: row.relatedLine, sourceKind: row.sourceKind, note: `Settlement reversed: ${approval.reason}`.slice(0, 500), createdBy: approval.requestedBy,
       obligation: row.obligation, approval: approval._id, reverses: row._id, movements: created.map((m) => m._id),
     }, ctx);
@@ -96,6 +96,7 @@ export const settlementReversalHandler = {
       const prior = await SupplyApproval.findOneAndUpdate({ _id: row.approval }, { $unset: { uniqueKeys: "" } }, { ...so(ctx) });
       if (ctx.undo && prior?.uniqueKeys?.length) ctx.undo.push(() => SupplyApproval.collection.updateOne({ _id: prior._id }, { $set: { uniqueKeys: prior.uniqueKeys } }));
     }
-    return { ledgerRow: rev._id, movements: created.map((m) => m._id) };
+    const outboxId=await enqueueLowStock(ctx,created.map(m=>m._id),approval._id);
+    return { outboxId,ledgerRow: rev._id, movements: created.map((m) => m._id) };
   },
 };

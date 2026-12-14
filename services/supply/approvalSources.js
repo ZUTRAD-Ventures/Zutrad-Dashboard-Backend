@@ -6,8 +6,8 @@ import { inSession } from './context.js';
 // rejected supply cannot remove its approval history from the ledger.
 export async function approvalSources(ctx, approval) {
   const {kind,subject,payload}=approval;
-  const fromLine=(s,l)=>({client:l.takenFrom??l.sourceOwner??s.client,borrowerClient:s.client,machineAssignment:l.machineAssignment,sourceMachineSerial:l.sourceMachineSerial,serialNumber:l.serialNumber,stockCode:l.stockCode,partNumber:l.partNumber,goodsSupplied:l.goodsSupplied,supply:s._id,line:l._id,obligation:l.obligation});
-  const fromOb=o=>({client:o.sourceClient,borrowerClient:o.borrowerClient,machineAssignment:o.machineAssignment,sourceMachineSerial:o.sourceMachineSerial,serialNumber:o.serialNumber,stockCode:o.stockCode,partNumber:o.partNumber,goodsSupplied:o.goodsSupplied,supply:o.originSupply,line:o.originLine,obligation:o._id});
+  const fromLine=(s,l)=>({client:l.takenFrom??l.sourceOwner??s.client,borrowerClient:s.client,sourceAllocation:l.storeAllocation,machineAssignment:l.machineAssignment,sourceMachineSerial:l.sourceMachineSerial,serialNumber:l.serialNumber,stockCode:l.stockCode,partNumber:l.partNumber,goodsSupplied:l.goodsSupplied,supply:s._id,line:l._id,obligation:l.obligation});
+  const fromOb=o=>({client:o.sourceClient,borrowerClient:o.borrowerClient,sourceAllocation:o.sourceAllocation,machineAssignment:o.machineAssignment,sourceMachineSerial:o.sourceMachineSerial,serialNumber:o.serialNumber,stockCode:o.stockCode,partNumber:o.partNumber,goodsSupplied:o.goodsSupplied,supply:o.originSupply,line:o.originLine,obligation:o._id});
   if(kind==='supply'||kind==='supply_reversal'||kind==='bulk_reversal'){
     const selections=kind==='bulk_reversal'?payload.items:[{supplyId:subject,lineIds:kind==='supply_reversal'?payload.lineIds:null}];
     const ids=selections.map(s=>s.supplyId);

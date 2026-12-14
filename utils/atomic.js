@@ -12,9 +12,8 @@ import { maybeFail } from "./faultInjection.js";
 // gets TRANSITION_BUDGET_MS. If it is not finished by then it is rolled back and
 // reported as failed; once the commit itself has started it is allowed to finish
 // (bounded by maxCommitTimeMS), so a "failed" answer is never followed by a commit.
-export class Abort extends Error {
-  constructor(status, body) { super(body.message); this.status = status; this.body = body; }
-}
+import { Abort } from "./abort.js";
+export { Abort };
 
 export const TRANSITION_BUDGET_MS = Number(process.env.SCHEDULE_TRANSITION_BUDGET_MS) || 1500;
 const COMMIT_MS = Number(process.env.SCHEDULE_COMMIT_MS) || 400;
@@ -40,7 +39,7 @@ const makeCtx = (budgetMs) => {
   return ctx;
 };
 
-export const runAtomic = async (work, { budgetMs = TRANSITION_BUDGET_MS } = {}) => {
+export const runAtomic = async (work, { budgetMs = TRANSITION_BUDGET_MS, requireTransaction = false } = {}) => {
   const ctx = makeCtx(budgetMs);
   let session;
   let timer;
@@ -66,6 +65,7 @@ export const runAtomic = async (work, { budgetMs = TRANSITION_BUDGET_MS } = {}) 
     return out;
   } catch (err) {
     if (!isTxUnsupported(err)) throw err;
+    if (requireTransaction) throw new Abort(503, {code:"TRANSACTION_REQUIRED",message:"This operation requires a MongoDB replica set. Nothing was saved."});
   } finally {
     clearTimeout(timer);
     if (session) await session.endSession().catch(() => {});
@@ -84,3 +84,6 @@ export const runAtomic = async (work, { budgetMs = TRANSITION_BUDGET_MS } = {}) 
     throw err;
   }
 };
+
+// Store/Supply financial operations must not fall back to compensating writes.
+export const runStockAtomic = (work, options = {}) => runAtomic(work, {...options, requireTransaction:true});

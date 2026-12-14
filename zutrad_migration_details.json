@@ -1,0 +1,584 @@
+{
+  "database": "zutrad_migration_test",
+  "replicaSet": false,
+  "counts": {
+    "items": 11,
+    "supplies": 9,
+    "ledger": 1,
+    "clients": 3,
+    "allocations": 0,
+    "assignments": 0,
+    "legacyAssignments": 0,
+    "obligations": 0,
+    "movements": 0,
+    "approvals": 0
+  },
+  "items": [
+    {
+      "item": "I1",
+      "itemType": "missing",
+      "owner": "missing",
+      "quantity": 3,
+      "classification": "missing",
+      "serialPresent": true,
+      "serialMatches": [
+        "I1"
+      ],
+      "stockCodePresent": false,
+      "partNumberPresent": true,
+      "fields": [
+        "__v",
+        "_id",
+        "createdAt",
+        "machine",
+        "machinePart",
+        "partNumber",
+        "quantity",
+        "serialNumber",
+        "updatedAt"
+      ]
+    },
+    {
+      "item": "I2",
+      "itemType": "missing",
+      "owner": "missing",
+      "quantity": 3,
+      "classification": "missing",
+      "serialPresent": true,
+      "serialMatches": [
+        "I2"
+      ],
+      "stockCodePresent": false,
+      "partNumberPresent": true,
+      "fields": [
+        "__v",
+        "_id",
+        "createdAt",
+        "machine",
+        "machinePart",
+        "partNumber",
+        "quantity",
+        "serialNumber",
+        "updatedAt"
+      ]
+    },
+    {
+      "item": "I3",
+      "itemType": "missing",
+      "owner": "missing",
+      "quantity": 6,
+      "classification": "missing",
+      "serialPresent": true,
+      "serialMatches": [
+        "I3"
+      ],
+      "stockCodePresent": false,
+      "partNumberPresent": true,
+      "fields": [
+        "__v",
+        "_id",
+        "createdAt",
+        "machine",
+        "machinePart",
+        "partNumber",
+        "quantity",
+        "serialNumber",
+        "updatedAt"
+      ]
+    },
+    {
+      "item": "I4",
+      "itemType": "missing",
+      "owner": "missing",
+      "quantity": 2,
+      "classification": "missing",
+      "serialPresent": true,
+      "serialMatches": [
+        "I4"
+      ],
+      "stockCodePresent": false,
+      "partNumberPresent": true,
+      "fields": [
+        "__v",
+        "_id",
+        "createdAt",
+        "machine",
+        "machinePart",
+        "partNumber",
+        "quantity",
+        "serialNumber",
+        "updatedAt"
+      ]
+    },
+    {
+      "item": "I5",
+      "itemType": "missing",
+      "owner": "missing",
+      "quantity": 12,
+      "classification": "missing",
+      "serialPresent": true,
+      "serialMatches": [
+        "I5"
+      ],
+      "stockCodePresent": false,
+      "partNumberPresent": true,
+      "fields": [
+        "__v",
+        "_id",
+        "createdAt",
+        "machine",
+        "machinePart",
+        "partNumber",
+        "quantity",
+        "serialNumber",
+        "updatedAt"
+      ]
+    },
+    {
+      "item": "I6",
+      "itemType": "missing",
+      "owner": "missing",
+      "quantity": 0,
+      "classification": "missing",
+      "serialPresent": true,
+      "serialMatches": [
+        "I6"
+      ],
+      "stockCodePresent": false,
+      "partNumberPresent": true,
+      "fields": [
+        "__v",
+        "_id",
+        "createdAt",
+        "machine",
+        "machinePart",
+        "partNumber",
+        "quantity",
+        "serialNumber",
+        "updatedAt"
+      ]
+    },
+    {
+      "item": "I7",
+      "itemType": "missing",
+      "owner": "missing",
+      "quantity": 6,
+      "classification": "missing",
+      "serialPresent": true,
+      "serialMatches": [
+        "I7"
+      ],
+      "stockCodePresent": false,
+      "partNumberPresent": true,
+      "fields": [
+        "__v",
+        "_id",
+        "createdAt",
+        "machine",
+        "machinePart",
+        "partNumber",
+        "quantity",
+        "serialNumber",
+        "updatedAt"
+      ]
+    },
+    {
+      "item": "I8",
+      "itemType": "missing",
+      "owner": "missing",
+      "quantity": 3,
+      "classification": "missing",
+      "serialPresent": true,
+      "serialMatches": [
+        "I8"
+      ],
+      "stockCodePresent": false,
+      "partNumberPresent": true,
+      "fields": [
+        "__v",
+        "_id",
+        "createdAt",
+        "machine",
+        "machinePart",
+        "partNumber",
+        "quantity",
+        "serialNumber",
+        "updatedAt"
+      ]
+    },
+    {
+      "item": "I9",
+      "itemType": "missing",
+      "owner": "missing",
+      "quantity": 34,
+      "classification": "missing",
+      "serialPresent": true,
+      "serialMatches": [
+        "I9"
+      ],
+      "stockCodePresent": false,
+      "partNumberPresent": true,
+      "fields": [
+        "__v",
+        "_id",
+        "createdAt",
+        "machine",
+        "machinePart",
+        "partNumber",
+        "quantity",
+        "serialNumber",
+        "updatedAt"
+      ]
+    },
+    {
+      "item": "I10",
+      "itemType": "missing",
+      "owner": "C2",
+      "quantity": 1,
+      "classification": "missing",
+      "serialPresent": true,
+      "serialMatches": [
+        "I10"
+      ],
+      "stockCodePresent": false,
+      "partNumberPresent": true,
+      "fields": [
+        "__v",
+        "_id",
+        "client",
+        "createdAt",
+        "machine",
+        "machinePart",
+        "partNumber",
+        "quantity",
+        "serialNumber",
+        "updatedAt"
+      ]
+    },
+    {
+      "item": "I11",
+      "itemType": "missing",
+      "owner": "general",
+      "quantity": 4,
+      "classification": "missing",
+      "serialPresent": true,
+      "serialMatches": [
+        "I11"
+      ],
+      "stockCodePresent": false,
+      "partNumberPresent": true,
+      "fields": [
+        "__v",
+        "_id",
+        "client",
+        "createdAt",
+        "machine",
+        "machinePart",
+        "partNumber",
+        "quantity",
+        "refNo",
+        "serialNumber",
+        "updatedAt"
+      ]
+    }
+  ],
+  "supplies": [
+    {
+      "supply": "S1",
+      "item": null,
+      "serialMatches": [],
+      "recipient": "C1",
+      "takenFrom": "missing",
+      "quantity": 20,
+      "status": "missing",
+      "hasAllocation": false,
+      "hasMachineAssignment": false,
+      "lineCount": 0,
+      "hasSupplyDate": true,
+      "hasCreatedAt": true,
+      "hasDescription": true,
+      "fields": [
+        "__v",
+        "_id",
+        "attachments",
+        "client",
+        "createdAt",
+        "goodsSupplied",
+        "partNumber",
+        "quantity",
+        "supplyDate",
+        "updatedAt",
+        "user"
+      ]
+    },
+    {
+      "supply": "S2",
+      "item": null,
+      "serialMatches": [],
+      "recipient": "C1",
+      "takenFrom": "missing",
+      "quantity": 10,
+      "status": "missing",
+      "hasAllocation": false,
+      "hasMachineAssignment": false,
+      "lineCount": 0,
+      "hasSupplyDate": true,
+      "hasCreatedAt": true,
+      "hasDescription": true,
+      "fields": [
+        "__v",
+        "_id",
+        "attachments",
+        "client",
+        "createdAt",
+        "goodsSupplied",
+        "partNumber",
+        "quantity",
+        "supplyDate",
+        "updatedAt",
+        "user"
+      ]
+    },
+    {
+      "supply": "S3",
+      "item": null,
+      "serialMatches": [],
+      "recipient": "C2",
+      "takenFrom": "missing",
+      "quantity": 15,
+      "status": "missing",
+      "hasAllocation": false,
+      "hasMachineAssignment": false,
+      "lineCount": 0,
+      "hasSupplyDate": true,
+      "hasCreatedAt": true,
+      "hasDescription": true,
+      "fields": [
+        "__v",
+        "_id",
+        "attachments",
+        "client",
+        "createdAt",
+        "goodsSupplied",
+        "partNumber",
+        "quantity",
+        "supplyDate",
+        "updatedAt",
+        "user"
+      ]
+    },
+    {
+      "supply": "S4",
+      "item": null,
+      "serialMatches": [],
+      "recipient": "C3",
+      "takenFrom": "missing",
+      "quantity": 8,
+      "status": "missing",
+      "hasAllocation": false,
+      "hasMachineAssignment": false,
+      "lineCount": 0,
+      "hasSupplyDate": true,
+      "hasCreatedAt": true,
+      "hasDescription": true,
+      "fields": [
+        "__v",
+        "_id",
+        "attachments",
+        "client",
+        "createdAt",
+        "goodsSupplied",
+        "partNumber",
+        "quantity",
+        "supplyDate",
+        "updatedAt",
+        "user"
+      ]
+    },
+    {
+      "supply": "S5",
+      "item": null,
+      "serialMatches": [],
+      "recipient": "C3",
+      "takenFrom": "missing",
+      "quantity": 4,
+      "status": "missing",
+      "hasAllocation": false,
+      "hasMachineAssignment": false,
+      "lineCount": 0,
+      "hasSupplyDate": true,
+      "hasCreatedAt": true,
+      "hasDescription": true,
+      "fields": [
+        "__v",
+        "_id",
+        "attachments",
+        "client",
+        "createdAt",
+        "goodsSupplied",
+        "partNumber",
+        "quantity",
+        "supplyDate",
+        "updatedAt",
+        "user"
+      ]
+    },
+    {
+      "supply": "S6",
+      "item": null,
+      "serialMatches": [
+        "I1"
+      ],
+      "recipient": "C1",
+      "takenFrom": "missing",
+      "quantity": 3,
+      "status": "missing",
+      "hasAllocation": false,
+      "hasMachineAssignment": false,
+      "lineCount": 0,
+      "hasSupplyDate": true,
+      "hasCreatedAt": true,
+      "hasDescription": true,
+      "fields": [
+        "__v",
+        "_id",
+        "attachments",
+        "client",
+        "createdAt",
+        "goodsSupplied",
+        "partNumber",
+        "quantity",
+        "serialNumber",
+        "supplyDate",
+        "updatedAt",
+        "user"
+      ]
+    },
+    {
+      "supply": "S7",
+      "item": "I3",
+      "serialMatches": [
+        "I3"
+      ],
+      "recipient": "C2",
+      "takenFrom": "missing",
+      "quantity": 2,
+      "status": "missing",
+      "hasAllocation": false,
+      "hasMachineAssignment": false,
+      "lineCount": 0,
+      "hasSupplyDate": true,
+      "hasCreatedAt": true,
+      "hasDescription": true,
+      "fields": [
+        "__v",
+        "_id",
+        "attachments",
+        "client",
+        "createdAt",
+        "goodsSupplied",
+        "partNumber",
+        "quantity",
+        "serialNumber",
+        "storeItem",
+        "supplyDate",
+        "updatedAt",
+        "user"
+      ]
+    },
+    {
+      "supply": "S8",
+      "item": "I10",
+      "serialMatches": [
+        "I10"
+      ],
+      "recipient": "C3",
+      "takenFrom": "C2",
+      "quantity": 2,
+      "status": "missing",
+      "hasAllocation": false,
+      "hasMachineAssignment": false,
+      "lineCount": 0,
+      "hasSupplyDate": true,
+      "hasCreatedAt": true,
+      "hasDescription": true,
+      "fields": [
+        "__v",
+        "_id",
+        "attachments",
+        "client",
+        "createdAt",
+        "goodsSupplied",
+        "partNumber",
+        "quantity",
+        "serialNumber",
+        "storeItem",
+        "supplyDate",
+        "takenFrom",
+        "transferNote",
+        "updatedAt",
+        "user"
+      ]
+    },
+    {
+      "supply": "S9",
+      "item": "I10",
+      "serialMatches": [
+        "I10"
+      ],
+      "recipient": "C3",
+      "takenFrom": "general",
+      "quantity": 3,
+      "status": "missing",
+      "hasAllocation": false,
+      "hasMachineAssignment": false,
+      "lineCount": 0,
+      "hasSupplyDate": true,
+      "hasCreatedAt": true,
+      "hasDescription": true,
+      "fields": [
+        "__v",
+        "_id",
+        "attachments",
+        "client",
+        "createdAt",
+        "goodsSupplied",
+        "quantity",
+        "refNo",
+        "serialNumber",
+        "storeItem",
+        "supplyDate",
+        "takenFrom",
+        "transferNote",
+        "updatedAt",
+        "user"
+      ]
+    }
+  ],
+  "ledger": [
+    {
+      "event": "L1",
+      "type": "borrowed_out",
+      "qtyChange": -2,
+      "owner": "C2",
+      "serialMatches": [],
+      "relatedSupply": "S8",
+      "hasObligation": false,
+      "hasMachineAssignment": false,
+      "hasCreatedAt": true,
+      "fields": [
+        "__v",
+        "_id",
+        "client",
+        "createdAt",
+        "createdBy",
+        "goodsSupplied",
+        "note",
+        "partNumber",
+        "qtyChange",
+        "relatedSupply",
+        "type"
+      ]
+    }
+  ]
+}

@@ -15,7 +15,8 @@ import immutableRecords from "../utils/immutableRecords.js";
 const SupplyLedgerSchema = new mongoose.Schema(
   {
     // the client who is OWED (the one the stock was taken FROM)
-    machineAssignment: { type: mongoose.Schema.Types.ObjectId, ref: "MachineAssignment", default: null },
+    machineAssignment: { type: mongoose.Schema.Types.ObjectId, ref: "PartAssignment", default: null },
+    sourceAllocation: { type: mongoose.Schema.Types.ObjectId, ref: "StockAllocation" },
     sourceMachineSerial: { type: String, default: "" },
     client: { type: mongoose.Schema.Types.ObjectId, ref: "Client", required: true },
     // the store item's serial number, trimmed + uppercased
@@ -26,7 +27,7 @@ const SupplyLedgerSchema = new mongoose.Schema(
       set: (v) => String(v ?? "").trim().toUpperCase(),
     },
     goodsSupplied: { type: String, trim: true, default: "" },
-    qtyChange: { type: Number, required: true },
+    qtyChange: { type: Number, required: true, validate: Number.isSafeInteger },
     // borrowed_out / settled / reversed (borrow undone) as before; settlement_reversed
     // puts a reversed repayment back on the debt (FSR-SUP-017).
     type: { type: String, enum: ["borrowed_out", "settled", "reversed", "settlement_reversed", "write_off"], required: true },
@@ -48,6 +49,25 @@ const SupplyLedgerSchema = new mongoose.Schema(
   { timestamps: { createdAt: true, updatedAt: false } }
 );
 
+// New events are always linked to the approved obligation and allocation.
+// Historical rows are read as-is; the migration will backfill references.
+SupplyLedgerSchema.pre("validate", function () {
+  if (!this.isNew) return;
+  for (const field of ["sourceAllocation", "obligation", "approval"]) {
+    if (!this[field]) this.invalidate(field, "Approved ledger events require this reference.");
+  }
+  if (this.type === "borrowed_out" && (!this.relatedSupply || !this.relatedLine)) this.invalidate("relatedLine", "A borrow must identify its supply line.");
+  if (this.type === "settlement_reversed" && !this.reverses) this.invalidate("reverses", "A settlement reversal must identify its original event.");
+  if (this.type === "borrowed_out" || this.type === "settlement_reversed") {
+    if (!(this.qtyChange < 0)) this.invalidate("qtyChange", "Borrow and settlement reversal must increase debt.");
+  } else if (!(this.qtyChange > 0)) this.invalidate("qtyChange", "Settlement, reversal and write-off must decrease debt.");
+});
+// The old per-supply unique index would block multi-line borrowing. Phase 6
+// must retire it after validating existing rows; never silently drop it at startup.
+SupplyLedgerSchema.index({ relatedSupply: 1, relatedLine: 1 }, { unique: true,
+  partialFilterExpression: { type: "borrowed_out", relatedSupply: { $type: "objectId" }, relatedLine: { $type: "objectId" } },
+  name: "uniq_borrow_obligation_per_line" });
+SupplyLedgerSchema.index({ relatedSupply: 1, relatedLine: 1, type: 1 });
 SupplyLedgerSchema.index({ client: 1, serialNumber: 1 });
 SupplyLedgerSchema.index({ relatedSupply: 1 });
 SupplyLedgerSchema.index({ obligation: 1, type: 1 });

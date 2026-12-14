@@ -1,3 +1,4 @@
+import { canChangeSpecialGrants } from "../utils/permissionGrants.js";
 import express from "express";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
@@ -394,7 +395,7 @@ router.patch("/users/:id/permissions", verifyToken, requireAdmin, async (req, re
   }
 
   try {
-    const target = await User.findById(req.params.id).select("role permissions");
+    const target = await User.findById(req.params.id).select("role permissions").lean();
     if (!target) return res.status(404).json({ message: "User not found." });
 
     if (target.role === "superadmin") {
@@ -403,18 +404,19 @@ router.patch("/users/:id/permissions", verifyToken, requireAdmin, async (req, re
       });
     }
 
-    // FSR-SCH-024 / 025: Schedule import and export permissions ("schedule:...")
-    // are special grants that only a Super Admin may add or remove.
-    const scheduleGrants = (list) => (list || []).filter((p) => p.startsWith("schedule:") || p.startsWith("supply:") || p === "reportExport").sort().join("|");
-    if (scheduleGrants(target.permissions) !== scheduleGrants(permissions) && req.userRole !== "superadmin") {
-      return res.status(403).json({ message: "Only a Super Admin can grant or remove Schedule, Supply and Report special permissions." });
+    // Only a Super Admin can change protected grants across all modules.
+    if (!canChangeSpecialGrants(req.userRole, target.permissions, permissions)) {
+      return res.status(403).json({ message: "Only a Super Admin can grant or remove Schedule, Supply, Report and Store special permissions." });
     }
 
-    const user = await User.findByIdAndUpdate(
-      req.params.id,
-      { permissions },
+    // Compare against the same role/grants just checked. A concurrent update
+    // must not let an Admin silently undo a Super Admin's special grant.
+    const user = await User.findOneAndUpdate(
+      { _id: target._id, role: target.role, permissions: target.permissions === undefined ? { $exists: false } : target.permissions },
+      { $set: { permissions } },
       { new: true }
     ).select("-passwordHash");
+    if (!user) return res.status(409).json({ message: "Permissions changed concurrently. Refresh and try again." });
 
     res.json({ message: "Permissions updated.", user });
   } catch {

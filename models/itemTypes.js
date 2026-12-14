@@ -6,7 +6,8 @@ export const ITEM_TYPES = {
 };
 export const DEFAULT_ITEM_TYPE = "part";
 export const itemTypeKeys = Object.keys(ITEM_TYPES);
-// Records saved before item types existed are parts.
-export const itemTypeOf = (value) => value || DEFAULT_ITEM_TYPE;
+// Store catalog uses Part/Consumable; Supply's historical API snapshots use lower case.
+// Missing old types are parts; unknown nonempty types stay invalid, never guessed.
+export const itemTypeOf = (value) => value == null || value === "" ? DEFAULT_ITEM_TYPE : String(value).trim().toLowerCase();
 
 export const lowStockThreshold = type => (ITEM_TYPES[itemTypeOf(type)]??ITEM_TYPES.part).lowStockThreshold;

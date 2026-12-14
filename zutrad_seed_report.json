@@ -1,0 +1,425 @@
+{
+  "database": "zutrad_seed_test",
+  "accounts": [
+    {
+      "email": "taoheed1414@gmail.com",
+      "role": "superadmin",
+      "id": "6b201e37d770de48f0e633a3",
+      "permissions": []
+    },
+    {
+      "email": "lewinauthur@gmail.com",
+      "role": "administrator",
+      "id": "6b201e37d770de48f0e633a6",
+      "permissions": [
+        "store",
+        "supply",
+        "maintenance",
+        "reports",
+        "reportSubmit",
+        "reportExport",
+        "store:import",
+        "store:export",
+        "supply:import",
+        "supply:export",
+        "schedule:import",
+        "schedule:export"
+      ]
+    },
+    {
+      "email": "lltaoheedll@gmail.com",
+      "role": "engineer",
+      "id": "6b201e38d770de48f0e633a9",
+      "permissions": [
+        "reports",
+        "maintenance",
+        "reportSubmit",
+        "schedule:export"
+      ]
+    },
+    {
+      "email": "genshinauthur@gmail.com",
+      "role": "management",
+      "id": "6b201e38d770de48f0e633ac",
+      "permissions": [
+        "reports",
+        "supply",
+        "reportSubmit",
+        "supply:export"
+      ]
+    }
+  ],
+  "reports": [
+    {
+      "name": "Pending engineer report",
+      "id": "6b201e38d770de48f0e633c3",
+      "status": "pending",
+      "archived": false
+    },
+    {
+      "name": "Pending management report",
+      "id": "6b201e38d770de48f0e633c6",
+      "status": "pending",
+      "archived": false
+    },
+    {
+      "name": "Approved report",
+      "id": "6b201e38d770de48f0e633c9",
+      "status": "approved",
+      "archived": false
+    },
+    {
+      "name": "Rejected report",
+      "id": "6b201e38d770de48f0e633cc",
+      "status": "rejected",
+      "archived": false
+    },
+    {
+      "name": "Withdrawn report",
+      "id": "6b201e38d770de48f0e633cf",
+      "status": "withdrawn",
+      "archived": false
+    },
+    {
+      "name": "Corrected version awaiting review",
+      "id": "6b201e38d770de48f0e633d2",
+      "status": "pending",
+      "archived": false
+    },
+    {
+      "name": "Resubmission of rejected report",
+      "id": "6b201e38d770de48f0e633d5",
+      "status": "pending",
+      "archived": false
+    },
+    {
+      "name": "Archived approved report",
+      "id": "6b201e38d770de48f0e633d8",
+      "status": "approved",
+      "archived": true
+    },
+    {
+      "name": "Archived legal hold",
+      "id": "6b201e38d770de48f0e633db",
+      "status": "rejected",
+      "archived": true
+    },
+    {
+      "name": "Archived tax record",
+      "id": "6b201e38d770de48f0e633de",
+      "status": "approved",
+      "archived": true
+    },
+    {
+      "name": "Deletion request awaiting independent review",
+      "id": "6b201e38d770de48f0e633e1",
+      "status": "approved",
+      "archived": true
+    }
+  ],
+  "schedules": [
+    {
+      "name": "Upcoming maintenance",
+      "id": "6b201e38d770de48f0e633e4",
+      "status": "pending",
+      "awaitingApproval": false
+    },
+    {
+      "name": "Due today",
+      "id": "6b201e38d770de48f0e633e9",
+      "status": "pending",
+      "awaitingApproval": false
+    },
+    {
+      "name": "Overdue task",
+      "id": "6b201e38d770de48f0e633ee",
+      "status": "pending",
+      "awaitingApproval": false
+    },
+    {
+      "name": "Awaiting completion approval",
+      "id": "6b201e38d770de48f0e633f4",
+      "status": "pending",
+      "awaitingApproval": true
+    },
+    {
+      "name": "Completion returned",
+      "id": "6b201e38d770de48f0e633fc",
+      "status": "pending",
+      "awaitingApproval": false
+    },
+    {
+      "name": "Completed on time",
+      "id": "6b201e38d770de48f0e63402",
+      "status": "completed",
+      "awaitingApproval": false
+    },
+    {
+      "name": "Completed late",
+      "id": "6b201e38d770de48f0e6340c",
+      "status": "completed",
+      "awaitingApproval": false
+    },
+    {
+      "name": "Archived completed task",
+      "id": "6b201e38d770de48f0e63416",
+      "status": "completed",
+      "awaitingApproval": false
+    },
+    {
+      "name": "Replacement task",
+      "id": "6b201e39d770de48f0e6341f",
+      "status": "pending",
+      "awaitingApproval": false
+    },
+    {
+      "name": "Correction proposed",
+      "id": "6b201e39d770de48f0e63424",
+      "status": "pending",
+      "awaitingApproval": false
+    },
+    {
+      "name": "Cancellation proposed",
+      "id": "6b201e39d770de48f0e6342b",
+      "status": "pending",
+      "awaitingApproval": false
+    }
+  ],
+  "store": [
+    {
+      "name": "Healthy General Stock part",
+      "code": "DEMO-NORMAL",
+      "item": "6b201e39d770de48f0e6343b",
+      "allocation": "6b201e39d770de48f0e6343e",
+      "serial": "MC-0001"
+    },
+    {
+      "name": "Low stock spare",
+      "code": "DEMO-LOW",
+      "item": "6b201e39d770de48f0e6344f",
+      "allocation": "6b201e39d770de48f0e63452",
+      "serial": "MC-0002"
+    },
+    {
+      "name": "Out of stock",
+      "code": "DEMO-ZERO",
+      "item": "6b201e39d770de48f0e63463",
+      "allocation": "6b201e39d770de48f0e63466",
+      "serial": "HT-0001"
+    },
+    {
+      "name": "Ink consumable",
+      "code": "DEMO-INK",
+      "item": "6b201e39d770de48f0e63477",
+      "allocation": "6b201e39d770de48f0e6347a",
+      "serial": "HT-0002"
+    },
+    {
+      "name": "Low consumable stock",
+      "code": "DEMO-LOW-INK",
+      "item": "6b201e39d770de48f0e63489",
+      "allocation": "6b201e39d770de48f0e6348c",
+      "serial": "MC-0003"
+    },
+    {
+      "name": "Client-owned main part",
+      "code": "DEMO-OWN",
+      "item": "6b201e39d770de48f0e6349c",
+      "allocation": "6b201e39d770de48f0e6349f",
+      "serial": "MC-0004"
+    },
+    {
+      "name": "Client-owned borrowable spare",
+      "code": "DEMO-BORROW",
+      "item": "6b201e39d770de48f0e634b2",
+      "allocation": "6b201e39d770de48f0e634b5",
+      "serial": "MC-0005"
+    },
+    {
+      "name": "Machine assigned main part",
+      "code": "DEMO-ASSIGNED",
+      "item": "6b201e39d770de48f0e634c8",
+      "allocation": "6b201e39d770de48f0e634cb",
+      "serial": "MC-0006"
+    },
+    {
+      "name": "Archived zero stock item",
+      "code": "DEMO-ARCHIVED",
+      "item": "6b201e39d770de48f0e634e7",
+      "allocation": "6b201e39d770de48f0e634ea",
+      "serial": "BC-0001"
+    },
+    {
+      "name": "Savema spare",
+      "code": "DEMO-Savema",
+      "item": "6b201e39d770de48f0e634fe",
+      "allocation": "6b201e39d770de48f0e63501",
+      "serial": "SVM-0001"
+    },
+    {
+      "name": "Sojet spare",
+      "code": "DEMO-Sojet",
+      "item": "6b201e39d770de48f0e63512",
+      "allocation": "6b201e39d770de48f0e63515",
+      "serial": "SJ-0001"
+    },
+    {
+      "name": "EIDOS spare",
+      "code": "DEMO-EIDOS",
+      "item": "6b201e39d770de48f0e63526",
+      "allocation": "6b201e39d770de48f0e63529",
+      "serial": "ED-0001"
+    },
+    {
+      "name": "Markem-Imaje spare",
+      "code": "DEMO-MarkemImaje",
+      "item": "6b201e39d770de48f0e6353a",
+      "allocation": "6b201e39d770de48f0e6353d",
+      "serial": "MI-0001"
+    }
+  ],
+  "supplies": [
+    {
+      "name": "pending",
+      "id": "6b201e39d770de48f0e63553",
+      "approval": "6b201e39d770de48f0e63557",
+      "status": "pending_approval"
+    },
+    {
+      "name": "rejected",
+      "id": "6b201e39d770de48f0e63566",
+      "approval": "6b201e39d770de48f0e6356a",
+      "status": "rejected"
+    },
+    {
+      "name": "withdrawn",
+      "id": "6b201e39d770de48f0e63581",
+      "approval": "6b201e3ad770de48f0e63585",
+      "status": "withdrawn"
+    },
+    {
+      "name": "expired",
+      "id": "6b201e3ad770de48f0e6359d",
+      "approval": "6b201e3ad770de48f0e635a1",
+      "status": "expired"
+    },
+    {
+      "name": "general multi-line posted",
+      "id": "6b201e3ad770de48f0e635bb",
+      "approval": "6b201e3ad770de48f0e635c0",
+      "status": "posted"
+    },
+    {
+      "name": "own allocation posted",
+      "id": "6b201e3ad770de48f0e635fa",
+      "approval": "6b201e3ad770de48f0e635fe",
+      "status": "posted"
+    },
+    {
+      "name": "open borrowing",
+      "id": "6b201e3ad770de48f0e63634",
+      "approval": "6b201e3ad770de48f0e63638",
+      "status": "posted"
+    },
+    {
+      "name": "partially repaid borrowing",
+      "id": "6b201e3ad770de48f0e63679",
+      "approval": "6b201e3ad770de48f0e6367d",
+      "status": "posted"
+    },
+    {
+      "name": "fully repaid borrowing",
+      "id": "6b201e3ad770de48f0e636be",
+      "approval": "6b201e3ad770de48f0e636c2",
+      "status": "posted"
+    },
+    {
+      "name": "machine borrowing",
+      "id": "6b201e3bd770de48f0e63705",
+      "approval": "6b201e3bd770de48f0e63709",
+      "status": "posted"
+    }
+  ],
+  "checks": [
+    "Password hash verifies for superadmin",
+    "Password hash verifies for administrator",
+    "Password hash verifies for engineer",
+    "Password hash verifies for management",
+    "Allocation 6b201e39d770de48f0e6343e available movement sum",
+    "Allocation 6b201e39d770de48f0e6343e assignment sum",
+    "Allocation 6b201e39d770de48f0e63452 available movement sum",
+    "Allocation 6b201e39d770de48f0e63452 assignment sum",
+    "Allocation 6b201e39d770de48f0e63466 available movement sum",
+    "Allocation 6b201e39d770de48f0e63466 assignment sum",
+    "Allocation 6b201e39d770de48f0e6347a available movement sum",
+    "Allocation 6b201e39d770de48f0e6347a assignment sum",
+    "Allocation 6b201e39d770de48f0e6348c available movement sum",
+    "Allocation 6b201e39d770de48f0e6348c assignment sum",
+    "Allocation 6b201e39d770de48f0e6349f available movement sum",
+    "Allocation 6b201e39d770de48f0e6349f assignment sum",
+    "Allocation 6b201e39d770de48f0e634b5 available movement sum",
+    "Allocation 6b201e39d770de48f0e634b5 assignment sum",
+    "Allocation 6b201e39d770de48f0e634cb available movement sum",
+    "Allocation 6b201e39d770de48f0e634cb assignment sum",
+    "Allocation 6b201e39d770de48f0e634ea available movement sum",
+    "Allocation 6b201e39d770de48f0e634ea assignment sum",
+    "Allocation 6b201e39d770de48f0e63501 available movement sum",
+    "Allocation 6b201e39d770de48f0e63501 assignment sum",
+    "Allocation 6b201e39d770de48f0e63515 available movement sum",
+    "Allocation 6b201e39d770de48f0e63515 assignment sum",
+    "Allocation 6b201e39d770de48f0e63529 available movement sum",
+    "Allocation 6b201e39d770de48f0e63529 assignment sum",
+    "Allocation 6b201e39d770de48f0e6353d available movement sum",
+    "Allocation 6b201e39d770de48f0e6353d assignment sum",
+    "Allocation 6b201e39d770de48f0e63545 available movement sum",
+    "Allocation 6b201e39d770de48f0e63545 assignment sum",
+    "Obligation 6b201e3ad770de48f0e63656 debt balance",
+    "Obligation 6b201e3ad770de48f0e6369b debt balance",
+    "Obligation 6b201e3ad770de48f0e636e0 debt balance",
+    "Obligation 6b201e3bd770de48f0e63731 debt balance",
+    "Four requested roles exist",
+    "Supply status pending_approval",
+    "Supply status rejected",
+    "Supply status withdrawn",
+    "Supply status expired",
+    "Supply status posted",
+    "Open and settled obligations exist",
+    "Startup cutover guard passed"
+  ],
+  "limitations": [
+    "Cancelled Schedule and second-Super-Admin approvals require --second-superadmin. Cancellation request is present.",
+    "Supply reversal/write-off/external receipt and attachment tests require uploading actual synthetic evidence through the app. No fake attachment metadata or approvals created."
+  ],
+  "clients": [
+    {
+      "id": "6b201e38d770de48f0e633af",
+      "name": "Demo Alpha Packaging"
+    },
+    {
+      "id": "6b201e38d770de48f0e633b4",
+      "name": "Demo Beta Foods"
+    },
+    {
+      "id": "6b201e38d770de48f0e633b9",
+      "name": "Demo Gamma Logistics"
+    },
+    {
+      "id": "6b201e38d770de48f0e633be",
+      "name": "Demo Inactive Client"
+    }
+  ],
+  "counts": {
+    "users": 4,
+    "clients": 4,
+    "reports": 11,
+    "schedules": 11,
+    "items": 13,
+    "allocations": 14,
+    "assignments": 1,
+    "movements": 26,
+    "supplies": 10,
+    "approvals": 13,
+    "obligations": 4,
+    "ledger": 6
+  }
+}

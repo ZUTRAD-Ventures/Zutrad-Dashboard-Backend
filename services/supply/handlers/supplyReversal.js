@@ -1,3 +1,5 @@
+import StockMovement from "../../../models/StockMovement.js";
+import {requireStockTransaction,sameId} from "../allocationContract.js";
 import {enqueueLowStock} from "../lowStock.js";
 // FSR-SUP-016 (reverse a posted entry or line) and the borrow half of 017
 // (a borrow cannot be reversed while settlements are still effective).
@@ -23,7 +25,7 @@ export const supplyReversalHandler = {
     if (typeof input.supplyId !== "string" || !isObjectIdString(input.supplyId)) throw fail(422, "INVALID_SUPPLY", "Choose the supply entry to reverse.");
     const supply = await inSession(Supply.findById(input.supplyId), ctx);
     if (!supply) throw fail(404, "NOT_FOUND", "Supply entry not found.");
-    if (!supply.lines.length) throw fail(422, "LEGACY_ENTRY", "This entry was saved before lines existed. Run the supply migration first (npm run migrate:supply).");
+    if (!supply.lines.length) throw fail(422, "LEGACY_ENTRY", "Historical supply has no verified original stock movement. It is read-only until supporting evidence is reconciled.");
     if (["pending_approval", "rejected", "withdrawn"].includes(supply.status)) throw fail(409, "NOT_POSTED", "Only a posted supply can be reversed.");
 
     const wanted = Array.isArray(input.lineIds) && input.lineIds.length ? input.lineIds.map(String) : null;
@@ -51,6 +53,7 @@ export const supplyReversalHandler = {
   },
 
   async approve(ctx, approval) {
+    requireStockTransaction(ctx);
     await assertPostingPeriodOpen(ctx);
     const { lineIds, restoreStock } = approval.payload;
     const supply = await inSession(Supply.findById(approval.subject), ctx);
@@ -66,17 +69,19 @@ export const supplyReversalHandler = {
     const movements = [];
     for (const line of chosen) {
       const i = supply.lines.findIndex((l) => String(l._id) === String(line._id));
+      const originalMovement=await inSession(StockMovement.findById(line.movement).lean(),ctx);
+      if(!line.storeAllocation||!originalMovement||originalMovement.kind!=="supply_out"||!sameId(originalMovement.allocation,line.storeAllocation)||!sameId(originalMovement.item,line.storeItem)||!sameId(originalMovement.supply,supply._id)||!sameId(originalMovement.supplyLine,line._id)||!sameId(originalMovement.machineAssignment,line.machineAssignment)||originalMovement.quantityChange!==-line.quantity)throw fail(409,"MOVEMENT_RECONCILIATION_REQUIRED","Original supply movement must be reconciled before reversal.");
       let obligationId = null;
       if (line.obligation) {
         // conditional: only while nothing has been repaid. Settlements still in force make this fail.
         const ob = await Obligation.findOneAndUpdate(
-          { _id: line.obligation, status: "open", outstanding: line.quantity, quantity: line.quantity },
+          { _id: line.obligation, sourceAllocation:line.storeAllocation,originLine:line._id,status: "open", outstanding: line.quantity, quantity: line.quantity },
           { $set: { status: "reversed", outstanding: 0 } }, { new: true, ...so(ctx) }
         );
         if (!ob) throw fail(409, "BORROW_HAS_SETTLEMENTS", "This borrow has effective settlements or write-offs. Reverse eligible repayments first; a write-off correction requires a separately specified workflow.");
         if (ctx.undo) ctx.undo.push(() => Obligation.collection.updateOne({ _id: ob._id }, { $set: { status: "open", outstanding: line.quantity } }));
         await insertOne(SupplyLedger, {
-          machineAssignment: line.machineAssignment, sourceMachineSerial: line.sourceMachineSerial, client: line.takenFrom, serialNumber: normalizeSerial(line.serialNumber), goodsSupplied: line.goodsSupplied,
+          sourceAllocation:line.storeAllocation,machineAssignment: line.machineAssignment, sourceMachineSerial: line.sourceMachineSerial, client: line.takenFrom, serialNumber: normalizeSerial(line.serialNumber), goodsSupplied: line.goodsSupplied,
           qtyChange: line.quantity, type: "reversed", relatedSupply: supply._id, relatedLine: line._id, sourceKind: line.sourceKind, note: `Reversed: ${approval.reason}`.slice(0, 500),
           createdBy: approval.requestedBy, obligation: ob._id, approval: approval._id,
         }, ctx);
@@ -84,8 +89,8 @@ export const supplyReversalHandler = {
       }
       if (restoreStock) {
         const mv = await moveStock(ctx, {
-          itemId: line.storeItem, machineAssignment: line.machineAssignment, delta: line.quantity, kind: "supply_reversal_in", approval: approval._id,
-          supply: supply._id, line: line._id, obligation: obligationId, effectiveDate: supply.supplyDateKey,
+          allocationId:line.storeAllocation,itemId: line.storeItem, machineAssignment: line.machineAssignment, delta: line.quantity, kind: "supply_reversal_in", approval: approval._id,
+          supply: supply._id, line: line._id, obligation: obligationId,reversesMovement:originalMovement._id, effectiveDate: supply.supplyDateKey,
         });
         movements.push(mv._id);
       }

@@ -1,19 +1,23 @@
+import {retentionDate} from "../utils/supplyLifecyclePolicy.js";
 import jwt from "jsonwebtoken";
 import {createHash} from "node:crypto";
 import os from "node:os";
 import {validateImport,publicPreview,confirmImport,batchReport,cancelImport} from "../services/supply/imports.js";
 import SupplyImportBatch from "../models/SupplyImportBatch.js";
-import {mayReadSupply,wideScope,mayExport,mayImport,postedScope,canReadEntry,filteredHistory,csvHistory,legacyDefaultEntries} from "../services/supply/history.js";
+import {mayReadSupply,wideScope,mayExport,mayImport,postedScope,historyScope,canReadEntry,filteredHistory,fullMatchingEntries,csvHistory,legacyDefaultEntries} from "../services/supply/history.js";
 import {enforceLimits,inspectAttachment,attachmentOf,uploadErrorBody,removalBlocker} from "../services/supply/attachments.js";
 import AuditLog from "../models/AuditLog.js";
-import {runAtomic} from "../utils/atomic.js";
+import {runStockAtomic as runAtomic} from "../utils/atomic.js";
 import express from "express";
 import multer from "multer";
 import path from "path";
 import fs from "fs";
 import { fileURLToPath } from "url";
 import mongoose from "mongoose";
-import MachineAssignment from "../models/MachineAssignment.js";
+import PartAssignment from "../models/PartAssignment.js";
+import StockAllocation from "../models/StockAllocation.js";
+import {isMachineActive} from "../utils/assignmentRules.js";
+import {assertAllocationIdentity,assertMachineIdentity} from "../services/supply/allocationContract.js";
 import Supply from "../models/Supply.js";
 import StoreItem, { canonicalMachine } from "../models/StoreItem.js";
 import Client from "../models/Client.js";
@@ -25,7 +29,7 @@ import { verifyToken, requirePermission, requireAdmin, requireSuperAdmin, requir
 import { Abort } from "../utils/atomic.js";
 import { sendFailure } from "../utils/httpErrors.js";
 import { verifyFileContent } from "../utils/fileVerification.js";
-import { REQUEST_KINDS, fail, isSamePart, stockIdentityKey } from "../utils/supplyRules.js";
+import { REQUEST_KINDS, fail, sameCatalogItem } from "../utils/supplyRules.js";
 import { ENTRY_STATUSES, UNPOSTED_STATUSES } from "../models/Supply.js";
 import { itemTypeOf, itemTypeKeys } from "../models/itemTypes.js";
 import { submitRequest, decideRequest, withdrawRequest } from "../services/supply/index.js";
@@ -126,6 +130,7 @@ const guarded = (fn) => async (req, res) => {
   } catch (err) {
     dropFiles(req);
     if (err instanceof Abort) return res.status(err.status).json(err.body);
+    if(err?.code===11000&&err.keyPattern?.receiptReference)return res.status(409).json({code:"DUPLICATE_RECEIPT",message:"This receipt line has already been posted."});
     sendFailure(res, err, "supply");
   }
 };
@@ -141,8 +146,8 @@ const linesOf = (body) => {
   const parsed = asList(body.lines);
   if (parsed) return parsed;
   if (body.lines === undefined && (body.storeItemId || body.serialNumber)) {
-    const { storeItemId, itemType, serialNumber, goodsSupplied, quantity, takenFromClientId, transferNote } = body;
-    return [{ storeItemId, itemType, serialNumber, goodsSupplied, quantity, takenFromClientId, transferNote }];
+    const { storeItemId, storeAllocationId, itemType, serialNumber, goodsSupplied, quantity, takenFromClientId, transferNote } = body;
+    return [{ storeItemId, storeAllocationId, itemType, serialNumber, goodsSupplied, quantity, takenFromClientId, transferNote }];
   }
   return null;
 };
@@ -160,12 +165,13 @@ const populateSupply = (query) =>
 
 // Entries saved before lines existed show as one posted line.
 const legacyLine = (row) => [{
-  _id: row._id, itemType: itemTypeOf(), stockCode: "", storeItem: row.storeItem?._id ?? row.storeItem ?? null, serialNumber: row.serialNumber ?? "", partNumber: "",
+  _id: row._id, itemType: itemTypeOf(), stockCode: "", storeItem: row.storeItem?._id ?? row.storeItem ?? null, serialNumber: row.serialNumber ?? "", partNumber: row.partNumber ?? "",
   goodsSupplied: row.goodsSupplied ?? "", quantity: row.quantity ?? 0, takenFrom: row.takenFrom ?? null,
   transferNote: row.transferNote ?? "", status: "posted", legacy: true,
+  sourceKind: row.legacyCutover?.sourceKind ?? "legacy_unknown", obligation: row.legacyCutover?.obligation ?? null,
 }];
 
-const DISPLAY_STATUS = { pending_approval: "Pending approval", rejected: "Rejected", withdrawn: "Withdrawn", posted: "Posted", reversed: "Reversed" };
+const DISPLAY_STATUS = { pending_approval: "Pending approval", rejected: "Rejected", withdrawn: "Cancelled", expired:"Expired", posted: "Posted", reversed: "Reversed" };
 
 // The older flat fields (goodsSupplied, serialNumber, quantity, takenFrom) are still
 // filled in, so screens that read them keep working. `quantity` counts only lines
@@ -177,8 +183,8 @@ const serializeSupply = (row, pendingReversal = new Set()) => {
   const partly = status === "posted" && live.length !== lines.length;
   return {
     ...row, id: row._id, status,
-    attachments:(row.attachments??[]).filter(f=>!f.removedAt).map(f=>({name:f.name,storedName:f.storedName,mimetype:f.mimetype,size:f.size,scanStatus:f.scanStatus??"pending"})),
-    displayStatus: partly ? "Partially Reversed" : DISPLAY_STATUS[status] ?? status,
+    attachments:(["withdrawn","expired","rejected"].includes(status)?[]:(row.attachments??[])).filter(f=>!f.removedAt).map(f=>({name:f.name,storedName:f.storedName,mimetype:f.mimetype,size:f.size,scanStatus:f.scanStatus??"pending"})),
+    displayStatus: row.legacyCutover ? "Historical (read-only)" : partly ? "Partially Reversed" : DISPLAY_STATUS[status] ?? status,
     client: withId(row.client),
     // consumables show no part number, in the screen and in every export (FSR-SUP-035)
     lines: lines.map((l) => ({ ...l, sourceKind: l.sourceKind ?? (l.machineAssignment ? "machine" : l.takenFrom ? "other_client" : l.sourceOwner ? "own_allocation" : "general_stock"), itemType: itemTypeOf(l.itemType), partNumber: itemTypeOf(l.itemType) === "consumable" ? "" : l.partNumber ?? "", takenFrom: withId(l.takenFrom) })),
@@ -209,13 +215,16 @@ const pendingReversalIds = async (ids) =>
 // ── GET /supply -list supply entries, newest first ───────────────────────────
 // ?status=posted (default, what older screens expect) | all | pending_approval,rejected,withdrawn,posted,reversed
 // (?view=entries = all). Non-posted statuses need the Supply permission or an admin role.
-const history = async(req)=>{
+const history = async(req,{legacy=false,fullEntries=false}={})=>{
   const actor=actorOf(req);if(!mayReadSupply(actor))throw fail(403,"SUPPLY_REQUIRED","Supply access required.");
-  const rows=await populateSupply(Supply.find(postedScope(actor)).sort({createdAt:-1,_id:-1})).lean();
+  const filter=legacy&&req.query.status===undefined?postedScope(actor):historyScope(actor);
+  const rows=await populateSupply(Supply.find(filter).sort({createdAt:-1,_id:-1})).lean();
   const pending=await pendingReversalIds(rows.map(r=>r._id));
-  return filteredHistory(rows.map(r=>serializeSupply(r,pending)),req.query);
+  const entries=rows.filter(r=>canReadEntry(actor,r)).map(r=>serializeSupply(r,pending));
+  const query=legacy?req.query:{...req.query,status:req.query.status??"posted,reversed"};
+  return fullEntries?fullMatchingEntries(entries,query):filteredHistory(entries,query);
 };
-router.get("/",verifyToken,guarded(async(req,res)=>res.json(legacyDefaultEntries(await history(req),req.query))));
+router.get("/",verifyToken,guarded(async(req,res)=>res.json(legacyDefaultEntries(await history(req,{legacy:true,fullEntries:true}),req.query))));
 router.get("/history",verifyToken,guarded(async(req,res)=>{
   const entries=await history(req),size=[10,25,50,100].includes(Number(req.query.size))?Number(req.query.size):25;
   const page=Math.max(1,Math.floor(Number(req.query.page)||1)),total=entries.length,start=(page-1)*size;
@@ -224,7 +233,7 @@ router.get("/history",verifyToken,guarded(async(req,res)=>{
 router.get("/export",verifyToken,guarded(async(req,res)=>{
   if(!mayExport(actorOf(req)))throw fail(403,"EXPORT_FORBIDDEN","Supply export permission required.");
   const format=req.query.format;if(!["csv","json"].includes(format))throw fail(400,"INVALID_FORMAT","Choose CSV or JSON.");
-  const entries=await history(req);const scope=wideScope(actorOf(req))?"Supply module":"Own records";
+  const entries=await history(req,{fullEntries:format==="json"});const scope=wideScope(actorOf(req))?"Supply module":"Own records";
   await AuditLog.create({action:"supply.history.export",entity:"supply",entityId:"history",actor:req.userId,details:{scope,filters:req.query,format,entries:entries.length,lines:entries.reduce((n,e)=>n+e.lines.length,0)}});
   res.attachment(`supply-history.${format}`).type(format).send(format==="csv"?csvHistory(entries,scope):JSON.stringify({scope,entries}));
 }));
@@ -236,30 +245,27 @@ router.get("/sources", verifyToken, requirePermission("supply"), guarded(async (
   const admin = req.userRole === "administrator" || req.userRole === "superadmin";
   const clientId = isObjectIdString(String(req.query.clientId ?? "")) ? String(req.query.clientId) : null;
   const owners = [null, ...(clientId ? [new mongoose.Types.ObjectId(clientId)] : [])];
-  const filter = admin ? {} : { client: { $in: owners } };
-  if (typeof req.query.itemType === "string" && itemTypeKeys.includes(req.query.itemType)) {
-    // rows saved before item types existed have no itemType and are parts
-    filter.itemType = req.query.itemType === "part" ? { $ne: "consumable" } : req.query.itemType;
+  const filter = admin ? {} : {ownerId:{$in:owners}};
+  const sources=[];
+  const allocations=await StockAllocation.find({...filter,quantity:{$gt:0}}).populate('item').populate('ownerId','companyName isActive').lean();
+  for(const a of allocations){
+    const i=a.item,owner=a.ownerId;
+    if(!i||(a.ownerType==='client'&&(!owner||owner.isActive===false)))continue;
+    try{assertAllocationIdentity({...a,item:i._id,ownerId:owner?._id??null},i,i._id);}catch{continue;}
+    if(req.query.itemType&&itemTypeOf(i.itemType)!==itemTypeOf(req.query.itemType))continue;
+    sources.push({id:a._id,storeAllocationId:a._id,storeItemId:i._id,itemType:itemTypeOf(i.itemType),serialNumber:i.serialNumber,stockCode:i.stockCode??'',partNumber:itemTypeOf(i.itemType)==='consumable'?'':i.partNumber??'',goodsSupplied:i.machinePart,machine:canonicalMachine(i.machine),available:a.quantity,owner:owner?{id:owner._id,companyName:owner.companyName}:null,sourceKind:!owner?'general_stock':String(owner._id)===clientId?'own_allocation':'other_client'});
   }
-  const items = await StoreItem.find(filter).populate("client", "companyName").sort({ serialNumber: 1 }).limit(5000).lean();
-  const sources = items.map((i) => ({
-    id: i._id, itemType: itemTypeOf(i.itemType), serialNumber: i.serialNumber, stockCode: i.refNo ?? "",
-    partNumber: itemTypeOf(i.itemType) === "consumable" ? "" : i.partNumber ?? "", goodsSupplied: i.machinePart, machine: canonicalMachine(i.machine),
-    available: i.quantity, owner: i.client ? { id: i.client._id, companyName: i.client.companyName } : null,
-    sourceKind: !i.client ? "general_stock" : String(i.client._id) === clientId ? "own_allocation" : "other_client",
-  }));
-  if (admin && req.query.itemType !== "consumable") {
-    const eligibleOwners = await User.find(ELIGIBLE).distinct("_id");
-    const assignments = await MachineAssignment.find({ownerUser:{$in:eligibleOwners},quantity:{$gt:0}}).populate("storeItem").populate("client", "companyName machines").lean();
-    for (const a of assignments) {
-      const i = a.storeItem;
-      const m = a.client?.machines?.find(m => String(m._id) === String(a.machineId));
-      if (!i || !m || String(a.client._id)===clientId || itemTypeOf(i.itemType) !== "part" || a.quantity <= 0) continue;
-      sources.push({ id: a._id, storeItemId: i._id, machineAssignmentId: a._id, machineId: m._id, machineSerial: m.serialNumber,
-        itemType: "part", serialNumber: i.serialNumber, stockCode: i.refNo ?? "", partNumber: i.partNumber ?? "", goodsSupplied: i.machinePart,
-        machine: canonicalMachine(i.machine), available: a.quantity, owner: { id: a.client._id, companyName: a.client.companyName }, sourceKind: "machine" });
+  if(admin&&req.query.itemType!=='consumable'){
+    const eligibleOwners=await User.find(ELIGIBLE).distinct('_id');
+    const assignments=await PartAssignment.find({ownerUser:{$in:eligibleOwners},quantity:{$gt:0}}).populate('item').populate('allocation').populate('client','companyName machines isActive').lean();
+    for(const a of assignments){
+      const i=a.item,al=a.allocation,c=a.client,m=c?.machines?.find(m=>String(m._id)===String(a.machineId));
+      if(!i||!al||!c||!m||!isMachineActive(m,c)||String(c._id)===clientId)continue;
+      try{assertAllocationIdentity(al,i,i._id);assertMachineIdentity({...a,item:i._id,allocation:al._id,client:c._id},al,i,c,m);}catch{continue;}
+      sources.push({id:a._id,storeItemId:i._id,storeAllocationId:al._id,machineAssignmentId:a._id,machineId:m._id,machineSerial:m.serialNumber,itemType:'part',serialNumber:i.serialNumber,stockCode:i.stockCode??'',partNumber:i.partNumber??'',goodsSupplied:i.machinePart,machine:canonicalMachine(i.machine),available:a.quantity,owner:{id:c._id,companyName:c.companyName},sourceKind:'machine'});
     }
   }
+  sources.sort((a,b)=>a.serialNumber.localeCompare(b.serialNumber)||String(a.id).localeCompare(String(b.id)));
   res.json(sources);
 }));
 
@@ -267,7 +273,7 @@ router.get("/sources", verifyToken, requirePermission("supply"), guarded(async (
 // MUST be registered before /:id routes so Express doesn't treat "files" as an id.
 router.get("/approvals/:id/evidence/:filename",verifyToken,guarded(async(req,res)=>{
   if(!isObjectIdString(req.params.id)||path.basename(req.params.filename)!==req.params.filename)throw fail(404,"NOT_FOUND","File not found.");
-  const a=await SupplyApproval.findById(req.params.id).lean();if(!a||a.status==="withdrawn"||!(req.userRole==="superadmin"||String(a.requestedBy)===String(req.userId))||!mayReadSupply(actorOf(req))&&!req.userPermissions?.includes("store"))throw fail(404,"NOT_FOUND","File not found.");
+  const a=await SupplyApproval.findById(req.params.id).lean();if(!a||["withdrawn","expired"].includes(a.status)||!(req.userRole==="superadmin"||String(a.requestedBy)===String(req.userId))||!mayReadSupply(actorOf(req))&&!req.userPermissions?.includes("store"))throw fail(404,"NOT_FOUND","File not found.");
   const f=a.evidence.find(x=>x.storedName===req.params.filename&&x.scanStatus==="clean");if(!f)throw fail(404,"NOT_FOUND","File not found.");
   if(a.kind===REQUEST_KINDS.SUPPLY){const e=await Supply.findById(a.subject).lean();if(!e||!["pending_approval","posted","reversed"].includes(e.status)||!e.attachments.some(x=>x.storedName===f.storedName&&!x.removedAt&&x.scanStatus==="clean"))throw fail(404,"NOT_FOUND","File not found.");}
   if(!fs.existsSync(path.join(UPLOAD_DIR,f.storedName)))throw fail(404,"NOT_FOUND","File not found.");res.download(path.join(UPLOAD_DIR,f.storedName),f.name);
@@ -291,6 +297,32 @@ router.post("/:id/attachments",verifyToken,requireAdmin,handleUpload,verifyUploa
     await AuditLog.create([{action:"supply.attachment.add",entity:"supply",entityId:String(e._id),actor:req.userId,details:{files:req.files.map(f=>f.filename)}}],{session});
   });res.json({message:"Attachments added."});
 }));
+// Removed evidence is never exposed by normal history or file routes. Super
+// Admin can inspect and recover evidence for an audited investigation.
+router.get("/:id/retained-evidence",verifyToken,requireSuperAdmin,guarded(async(req,res)=>{
+ if(!isObjectIdString(req.params.id))throw fail(404,"NOT_FOUND","Entry not found.");
+ const e=await Supply.findById(req.params.id).lean();if(!e)throw fail(404,"NOT_FOUND","Entry not found.");
+ await AuditLog.create({action:'supply.evidence.list',entity:'supply',entityId:String(e._id),actor:req.userId});
+ res.json((e.attachments??[]).filter(x=>x.removedAt).map(x=>({name:x.name,storedName:x.storedName,removedAt:x.removedAt,retentionUntil:x.retentionUntil??retentionDate(x.removedAt),removalReason:x.removalReason,legalHold:!!(e.evidenceHold||x.legalHold)})));
+}));
+router.put("/:id/evidence-hold",verifyToken,requireSuperAdmin,guarded(async(req,res)=>{
+ if(!isObjectIdString(req.params.id))throw fail(404,'NOT_FOUND','Entry not found.');
+ const reason=String(req.body?.reason??'').trim(),hold=req.body?.hold;
+ if(typeof hold!=='boolean'||reason.length<3||reason.length>500)throw fail(422,'REASON_REQUIRED','A hold decision and reason are required.');
+ await runAtomic(async(session)=>{
+  const e=await Supply.findById(req.params.id).session(session).lean();if(!e||!['posted','reversed'].includes(e.status??'posted'))throw fail(404,'NOT_FOUND','Entry not found.');
+  await Supply.collection.updateOne({_id:e._id},{$set:{evidenceHold:hold}},{session});
+  await AuditLog.create([{action:'supply.evidence.hold',entity:'supply',entityId:String(e._id),actor:req.userId,details:{hold,reason,previous:!!e.evidenceHold}}],{session});
+ });res.json({hold});
+}));
+router.post("/:id/retained-evidence/:filename/recover",verifyToken,requireSuperAdmin,guarded(async(req,res)=>{
+ if(!isObjectIdString(req.params.id)||path.basename(req.params.filename)!==req.params.filename)throw fail(404,"NOT_FOUND","File not found.");
+ const reason=String(req.body?.reason??'').trim();if(reason.length<3||reason.length>500)throw fail(422,'REASON_REQUIRED','Enter the reason for evidence recovery.');
+ const e=await Supply.findById(req.params.id).lean(),file=e?.attachments?.find(x=>x.storedName===req.params.filename&&x.removedAt&&x.scanStatus==='clean');
+ if(!file||!fs.existsSync(path.join(UPLOAD_DIR,file.storedName)))throw fail(404,'NOT_FOUND','Retained evidence unavailable.');
+ await AuditLog.create({action:'supply.evidence.recover',entity:'supply',entityId:String(e._id),actor:req.userId,details:{file:file.storedName,reason}});
+ res.download(path.join(UPLOAD_DIR,file.storedName),file.name);
+}));
 router.post("/:id/attachments/:filename/remove",verifyToken,requireSuperAdmin,guarded(async(req,res)=>{
   if(!isObjectIdString(req.params.id))throw fail(404,"NOT_FOUND","Entry not found.");
   const reason=String(req.body.reason??"").trim();if(req.body.confirmed!==true||reason.length<3||reason.length>500)throw fail(422,"REASON_REQUIRED","Confirm removal and enter a reason (3–500 characters).");
@@ -298,8 +330,8 @@ router.post("/:id/attachments/:filename/remove",verifyToken,requireSuperAdmin,gu
     if(!session)throw fail(503,"TRANSACTION_REQUIRED","Attachment management requires a database transaction.");
     const e=await Supply.findById(req.params.id).session(session).lean(),f=e?.attachments.find(f=>f.storedName===req.params.filename&&!f.removedAt);
     if(!f||!["posted","reversed"].includes(e.status??"posted"))throw fail(404,"NOT_FOUND","Attachment not found.");const blocked=removalBlocker(e,f);if(blocked)throw fail(409,blocked.code,blocked.message);
-    await Supply.collection.updateOne({_id:e._id,"attachments.storedName":f.storedName},{$set:{"attachments.$.removedAt":new Date(),"attachments.$.removedBy":new mongoose.Types.ObjectId(req.userId),"attachments.$.removalReason":reason}},{session});
-    await AuditLog.create([{action:"supply.attachment.remove",entity:"supply",entityId:String(e._id),actor:req.userId,details:{file:f.storedName,reason}}],{session});
+    await Supply.collection.updateOne({_id:e._id,"attachments.storedName":f.storedName},{$set:{"attachments.$.removedAt":new Date(),"attachments.$.removedBy":new mongoose.Types.ObjectId(req.userId),"attachments.$.removalReason":reason,"attachments.$.retentionUntil":retentionDate()}},{session});
+    await AuditLog.create([{action:"supply.attachment.remove",entity:"supply",entityId:String(e._id),actor:req.userId,details:{file:f.storedName,reason,retentionUntil:retentionDate()}}],{session});
   });res.json({message:"Attachment hidden and retained as evidence."});
 }));
 
@@ -312,7 +344,7 @@ router.get("/owed", verifyToken, requireAnyPermission(["supply", "store"]), asyn
       { $sort: { createdAt: 1 } }, // so $last is the most recent description
       {
         $group: {
-          _id: { client: "$client", serialNumber: "$serialNumber", machineAssignment: { $ifNull: ["$machineAssignment", null] } },
+          _id: { client: "$client", serialNumber: "$serialNumber", machineAssignment: { $ifNull: ["$machineAssignment", null] },sourceAllocation:{$ifNull:["$sourceAllocation",null]} },
           sourceMachineSerial: { $last: "$sourceMachineSerial" },
           total: { $sum: "$qtyChange" },
           goodsSupplied: { $last: "$goodsSupplied" },
@@ -322,19 +354,19 @@ router.get("/owed", verifyToken, requireAnyPermission(["supply", "store"]), asyn
         },
       },
       { $match: { total: { $lt: 0 } } },
-      { $project: { _id: 0, client: "$_id.client", serialNumber: "$_id.serialNumber", machineAssignment: "$_id.machineAssignment", sourceMachineSerial: 1, goodsSupplied: 1, firstTakenAt:1, latestMovementAt:1, lastTakenAt: 1, owed: { $multiply: ["$total", -1] } } },
+      { $project: { _id: 0, client: "$_id.client", serialNumber: "$_id.serialNumber", machineAssignment: "$_id.machineAssignment",sourceAllocation:"$_id.sourceAllocation", sourceMachineSerial: 1, goodsSupplied: 1, firstTakenAt:1, latestMovementAt:1, lastTakenAt: 1, owed: { $multiply: ["$total", -1] } } },
       { $sort: { lastTakenAt: -1 } },
     ]);
     await Client.populate(rows, { path: "client", select: "companyName" });
-    const items=await StoreItem.find({serialNumber:{$in:rows.map(r=>r.serialNumber)}}).select("serialNumber refNo").lean();
-    const codes=new Map(items.map(i=>[i.serialNumber,i.refNo]));
+    const items=await StoreItem.find({serialNumber:{$in:rows.map(r=>r.serialNumber)}}).select("serialNumber stockCode").lean();
+    const codes=new Map(items.map(i=>[i.serialNumber,i.stockCode]));
     const aggregate=rows.filter(r=>r.client).map(r=>({...r,stockCode:codes.get(r.serialNumber)??"",client:withId(r.client.toObject?.()??r.client)}));
     if(req.query.detail === "obligations") {
-      const obs=await Obligation.find({status:"open",outstanding:{$gt:0}}).populate("sourceClient","companyName").populate("sourceItem","refNo").sort({createdAt:-1}).lean();
+      const obs=await Obligation.find({status:"open",outstanding:{$gt:0}}).populate("sourceClient","companyName").populate("sourceItem","stockCode").sort({createdAt:-1}).lean();
       const latest=await SupplyLedger.aggregate([{$match:{obligation:{$in:obs.map(o=>o._id)}}},{$group:{_id:"$obligation",latest:{$max:"$createdAt"}}}]);
       const dates=new Map(latest.map(x=>[String(x._id),x.latest]));
-      const detailed=obs.map(o=>({owedToType:o.machineAssignment?"machine":"client",id:o._id,client:withId(o.sourceClient),machineAssignment:o.machineAssignment,sourceMachineSerial:o.sourceMachineSerial,serialNumber:o.serialNumber,stockCode:o.stockCode||o.sourceItem?.refNo||"",goodsSupplied:o.goodsSupplied,owed:o.outstanding,firstTakenAt:o.originalBorrowAt||(o.legacy?null:o.createdAt),lastTakenAt:o.originalBorrowAt||(o.legacy?null:o.createdAt),latestMovementAt:dates.get(String(o._id))||o.originalBorrowAt||(o.legacy?null:o.createdAt),settlementStatus:obligationStatus(o)}));
-      const group=r=>`${r.client?.id??r.client?._id}|${r.serialNumber}|${r.machineAssignment??""}`;
+      const detailed=obs.map(o=>({owedToType:o.machineAssignment?"machine":"client",id:o._id,sourceAllocation:o.sourceAllocation,client:withId(o.sourceClient),machineAssignment:o.machineAssignment,sourceMachineSerial:o.sourceMachineSerial,serialNumber:o.serialNumber,stockCode:o.stockCode||o.sourceItem?.stockCode||"",goodsSupplied:o.goodsSupplied,owed:o.outstanding,firstTakenAt:o.originalBorrowAt||(o.legacy?null:o.createdAt),lastTakenAt:o.originalBorrowAt||(o.legacy?null:o.createdAt),latestMovementAt:dates.get(String(o._id))||o.originalBorrowAt||(o.legacy?null:o.createdAt),settlementStatus:obligationStatus(o)}));
+      const group=r=>`${r.client?.id??r.client?._id}|${r.serialNumber}|${r.machineAssignment??""}|${r.sourceAllocation??""}`;
       const counts=new Map();for(const r of detailed)counts.set(group(r),(counts.get(group(r))??0)+r.owed);
       const unmigrated=aggregate.flatMap(r=>{const remaining=r.owed-(counts.get(group(r))??0);return remaining>0?[{...r,owed:remaining,settlementStatus:"Legacy — reconciliation needed"}]:[];});
       return res.json([...detailed,...unmigrated].map(r=>({...r,owedToType:r.machineAssignment?"machine":"client"})).filter(r=>!req.query.owedToType||r.owedToType===req.query.owedToType));
@@ -350,22 +382,20 @@ router.get("/obligations", verifyToken, requireAdmin, requireAnyPermission(["sup
   const rows = await Obligation.find(req.query.status === "all" ? {} : { status: "open", outstanding: { $gt: 0 } })
     .populate("sourceClient", "companyName").populate("borrowerClient", "companyName").sort({ createdAt: -1 }).lean();
   const owedRows = new Map((await StoreItem.find({ _id: { $in: rows.map((r) => r.sourceItem) } }).lean()).map((i) => [String(i._id), i]));
-  const keyOf = (r) => stockIdentityKey(owedRows.get(String(r.sourceItem)) ?? r);
-  const parts = [...new Set(rows.filter((r) => itemTypeOf(r.itemType) !== "consumable").map((r) => r.partNumber).filter(Boolean))];
-  const descriptions = [...new Set(rows.filter((r) => itemTypeOf(r.itemType) === "consumable").map((r) => r.goodsSupplied).filter(Boolean))];
-  const or = [
-    ...(parts.length ? [{ itemType: { $ne: "consumable" }, partNumber: { $in: parts } }] : []),
-    ...(descriptions.length ? [{ itemType: "consumable", machinePart: { $in: descriptions } }] : []),
-  ];
-  const stock = or.length ? await StoreItem.find({ $or: or, quantity: { $gt: 0 } }).select("serialNumber partNumber machinePart machine itemType quantity client").lean() : [];
-  res.json(rows.map((r) => ({
-    ...r, settlementStatus: obligationStatus(r), originalBorrowAt:r.originalBorrowAt??(r.legacy?null:r.createdAt), stockCode:r.stockCode||owedRows.get(String(r.sourceItem))?.refNo||"", id: r._id, sourceClient: withId(r.sourceClient), borrowerClient: withId(r.borrowerClient),
-    // only General Stock and the borrower's own stock are valid internal sources (FSR-SUP-011)
-    candidates: stock
-      .filter((s) => keyOf(r) !== "" && stockIdentityKey(s) === keyOf(r) && (r.machineAssignment || String(s._id) !== String(r.sourceItem)) && (!r.machineAssignment || canonicalMachine(s.machine)===canonicalMachine(owedRows.get(String(r.sourceItem))?.machine)) &&
-        (!s.client || (r.borrowerClient && String(s.client) === String(r.borrowerClient._id ?? r.borrowerClient))))
-      .map((s) => ({ id: s._id, serialNumber: s.serialNumber, available: s.quantity, sourceKind: s.client ? "borrower_stock" : "general_stock" })),
+  const stock=[];
+  if(rows.length){
+    for(const a of await StockAllocation.find({quantity:{$gt:0}}).populate('item').populate('ownerId','isActive').lean()){
+      const i=a.item,owner=a.ownerId;
+      if(!i||(a.ownerType==='client'&&(!owner||owner.isActive===false)))continue;
+      try{assertAllocationIdentity({...a,item:i._id,ownerId:owner?._id??null},i,i._id);}catch{continue;}
+      stock.push({...i,allocationId:a._id,client:owner?._id??null,quantity:a.quantity});
+    }
+  }
+  res.json(rows.map(r=>({...r,settlementStatus:obligationStatus(r),originalBorrowAt:r.originalBorrowAt??(r.legacy?null:r.createdAt),stockCode:r.stockCode||owedRows.get(String(r.sourceItem))?.stockCode||'',id:r._id,sourceClient:withId(r.sourceClient),borrowerClient:withId(r.borrowerClient),
+    candidates:!r.sourceAllocation?[]:stock.filter(s=>sameCatalogItem(s,owedRows.get(String(r.sourceItem)))&&(r.machineAssignment||String(s.allocationId)!==String(r.sourceAllocation))&&(!r.machineAssignment||canonicalMachine(s.machine)===canonicalMachine(owedRows.get(String(r.sourceItem))?.machine))&&(!s.client||(r.borrowerClient&&String(s.client)===String(r.borrowerClient._id??r.borrowerClient))))
+      .map(s=>({id:s.allocationId,storeAllocationId:s.allocationId,storeItemId:s._id,serialNumber:s.serialNumber,available:s.quantity,sourceKind:s.client?'borrower_stock':'general_stock'}))
   })));
+
 }));
 
 // ── GET /supply/settlements?obligationId= -repayments that can be reversed ───
@@ -406,7 +436,7 @@ router.get("/approvals", verifyToken, guarded(async (req, res) => {
   const filter = {};
   if(!mayReadSupply(actorOf(req))&&!req.userPermissions?.includes("store"))throw fail(403,"SUPPLY_REQUIRED","Supply or Store access required.");
   const status = String(req.query.status ?? "pending");
-  if (status !== "all") filter.status = { $in: status.split(",").filter((s) => ["pending", "approved", "rejected", "withdrawn"].includes(s)) };
+  if (status !== "all") filter.status = { $in: status.split(",").filter((s) => ["pending", "approved", "rejected", "withdrawn", "expired"].includes(s)) };
   if (typeof req.query.kind === "string" && Object.values(REQUEST_KINDS).includes(req.query.kind)) filter.kind = req.query.kind;
   if (req.userRole !== "superadmin") filter.requestedBy = req.userId;
   const rows = await SupplyApproval.find(filter).sort({ createdAt: -1, _id:-1 })
@@ -485,12 +515,15 @@ const runImport=(confirm)=>async(req,res)=>{
   try{
     const batchId=req.body.batchId;
     if(typeof batchId!=="string"||!/^[a-zA-Z0-9_-]{8,80}$/.test(batchId))throw fail(422,"BATCH_ID","A valid batch ID is required.");
-    if(confirm){const prior=await SupplyImportBatch.findOne({actor:req.userId,batchId});if(prior)return res.json(await batchReport(prior));}
     const digest=await importDigest(req);
+    if(confirm){const prior=await SupplyImportBatch.findOne({actor:req.userId,batchId});if(prior){
+      if(prior.digest&&prior.digest!==digest)throw fail(409,'BATCH_PAYLOAD_CHANGED','Batch ID belongs to different files.');
+      const report=await batchReport(prior);if(report.status!=='interrupted')return res.json(report);
+    }}
     if(confirm){let token;try{token=jwt.verify(req.body.previewToken,process.env.JWT_SECRET,{algorithms:["HS256"]});}catch{throw fail(409,"PREVIEW_REQUIRED","Preview the current files before confirming.");}
       if(token.purpose!=="supply-import"||token.actor!==String(req.userId)||token.batchId!==batchId||token.digest!==digest)throw fail(409,"PREVIEW_REQUIRED","The import files changed. Preview them again.");}
     const preview=await validateImport(req.files.sheet[0],req.files.attachments??[],req.importTemp,actorOf(req));
-    res.json(confirm?await confirmImport(preview,batchId,actorOf(req),req.body.acknowledged==="true",UPLOAD_DIR):{...publicPreview(preview),previewToken:jwt.sign({purpose:"supply-import",actor:String(req.userId),batchId,digest},process.env.JWT_SECRET,{expiresIn:"30m"})});
+    res.json(confirm?await confirmImport(preview,batchId,actorOf(req),req.body.acknowledged==="true",UPLOAD_DIR,digest):{...publicPreview(preview),previewToken:jwt.sign({purpose:"supply-import",actor:String(req.userId),batchId,digest},process.env.JWT_SECRET,{expiresIn:"30m"})});
   }catch(e){if(e instanceof Abort)return res.status(e.status).json(e.body);sendFailure(res,e,"supply import");}
 };
 router.post("/import/preview",verifyToken,importAccess,importUpload,runImport(false));
@@ -499,7 +532,7 @@ router.get("/import/:batchId",verifyToken,importAccess,guarded(async(req,res)=>{
 router.post("/import/:batchId/cancel",verifyToken,importAccess,guarded(async(req,res)=>{const b=await SupplyImportBatch.findOne({actor:req.userId,batchId:req.params.batchId});if(!b)throw fail(404,"NOT_FOUND","Import batch not found.");res.json(await cancelImport(b,actorOf(req)));}));
 // The previous one-row JSON endpoint would bypass the mandatory preview and file limits.
 router.post("/import",verifyToken,importAccess,(_req,res)=>res.status(410).json({message:"Use the grouped import preview and confirmation workflow."}));
-router.get("/ledger",verifyToken,requireAdmin,requireAnyPermission(["supply","store"]),guarded(async(req,res)=>res.json(await ledgerView(req.query))));
+router.get("/ledger",verifyToken,requireAdmin,requireAnyPermission(["supply","store"]),guarded(async(req,res)=>res.json(await ledgerView(req.query,actorOf(req)))));
 // Accounting periods (FSR-SUP-003) - Super Admin only
 router.get("/periods",verifyToken,requireSuperAdmin,guarded(async(req,res)=>res.json(await listPeriods())));
 router.post("/periods",verifyToken,requireSuperAdmin,guarded(async(req,res)=>res.status(201).json(await createPeriod(req.body,actorOf(req)))));
@@ -532,10 +565,10 @@ router.post("/:id/reversals", verifyToken, requireSuperAdmin, handleUpload, veri
 })));
 
 // POST /supply/owed/repay -propose a repayment against one obligation (Admin / Super Admin)
-// Body: { obligationId, quantity, sourceKind, receiptRef? | sourceItemId?, note? } (+ files for a receipt)
+// Body: { obligationId, quantity, sourceKind, receiptRef? | sourceAllocationId?, note? } (+ files for a receipt)
 router.post("/owed/repay", verifyToken, requireAdmin, handleUpload, verifyUploads, submit(REQUEST_KINDS.REPAYMENT, (req) => ({
   obligationId: req.body.obligationId, quantity: req.body.quantity, sourceKind: req.body.sourceKind,
-  receiptRef: req.body.receiptRef, receiptMachineType:req.body.receiptMachineType, sourceItemId: req.body.sourceItemId, note: req.body.note, idempotencyKey: req.body.idempotencyKey,
+  receiptRef: req.body.receiptRef, receiptMachineType:req.body.receiptMachineType, sourceAllocationId: req.body.sourceAllocationId, note: req.body.note, idempotencyKey: req.body.idempotencyKey,
 })));
 
 // POST /supply/settlements/:id/reversals -propose reversing a repayment (Super Admin)

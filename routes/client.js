@@ -1,10 +1,15 @@
+import PartAssignment from "../models/PartAssignment.js";
 import MachineAssignment from "../models/MachineAssignment.js";
 import mongoose from "mongoose";
 import express from "express";
 import Client from "../models/Client.js";
 import { verifyToken, requireAdmin, requireSuperAdmin } from "../middleware/auth.js";
-import { MACHINE_TYPES, canonicalMachine } from "../models/StoreItem.js";
+import { MACHINE_TYPES, canonicalMachine } from "../utils/machineCatalog.js";
 import { exactCI, isObjectIdString } from "../utils/normalize.js";
+
+// Protect canonical and unmigrated legacy machine links until the migration is complete.
+const hasMachineAssignments = async (filter) =>
+  Boolean(await PartAssignment.exists(filter) || await MachineAssignment.exists(filter));
 
 const router = express.Router();
 
@@ -107,7 +112,7 @@ router.put("/:id", verifyToken, async (req, res) => {
       if (typeof req.body.isActive !== "boolean") return res.status(400).json({ message: "isActive must be true or false." });
     }
 
-    if (await MachineAssignment.exists({ client: existingClient._id }) && Object.keys(req.body ?? {}).some(k => k === "machines" || k.startsWith("machines.") || k.startsWith("$"))) return res.status(409).json({ message: "Update assigned machines through their individual machine editor." });
+    if (await hasMachineAssignments({ client: existingClient._id }) && Object.keys(req.body ?? {}).some(k => k === "machines" || k.startsWith("machines.") || k.startsWith("$"))) return res.status(409).json({ message: "Update assigned machines through their individual machine editor." });
     const client = await Client.findByIdAndUpdate(existingClient._id, req.body, {
       new: true,
       runValidators: true,
@@ -125,7 +130,7 @@ router.delete("/:id", verifyToken, requireSuperAdmin, async (req, res) => {
     const existingClient = await resolveClientDocument(req.params.id);
     if (!existingClient) return res.status(404).json({ message: "Client not found" });
 
-    if (await MachineAssignment.exists({ client: existingClient._id })) return res.status(409).json({ message: "Client has installed machine stock. Resolve assignments before deleting." });
+    if (await hasMachineAssignments({ client: existingClient._id })) return res.status(409).json({ message: "Client has installed machine stock. Resolve assignments before deleting." });
     const client = await Client.findByIdAndDelete(existingClient._id);
     if (!client) return res.status(404).json({ message: "Client not found" });
     res.json({ message: "Client deleted" });
@@ -406,7 +411,7 @@ router.put("/:id/machines/:machineId", verifyToken, requireMachineEditor, async 
       }
     }
 
-    if (await MachineAssignment.exists({ client: client._id, machineId: machine._id }) && ("_id" in req.body || ("serialNumber" in req.body && String(req.body.serialNumber) !== String(machine.serialNumber)))) return res.status(409).json({ message: "Assigned machine identity cannot be changed until its assignments are resolved." });
+    if (await hasMachineAssignments({ client: client._id, machineId: machine._id }) && ("_id" in req.body || ("serialNumber" in req.body && String(req.body.serialNumber) !== String(machine.serialNumber)))) return res.status(409).json({ message: "Assigned machine identity cannot be changed until its assignments are resolved." });
     Object.assign(machine, req.body);
     await client.save();
     res.json(client);
@@ -420,7 +425,7 @@ router.delete("/:id/machines/:machineId", verifyToken, requireSuperAdmin, async 
   try {
     const client = await resolveClientDocument(req.params.id);
     if (!client) return res.status(404).json({ message: "Client not found" });
-    if (await MachineAssignment.exists({ client: client._id, machineId: req.params.machineId })) return res.status(409).json({ message: "Machine has installed stock. Resolve assignments before deleting." });
+    if (await hasMachineAssignments({ client: client._id, machineId: req.params.machineId })) return res.status(409).json({ message: "Machine has installed stock. Resolve assignments before deleting." });
     const beforeCount = client.machines.length;
     client.machines = client.machines.filter((m) => m._id.toString() !== req.params.machineId);
     const afterCount = client.machines.length;

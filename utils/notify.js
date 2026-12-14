@@ -1,5 +1,7 @@
 import Notification from "../models/Notification.js";
 import User from "../models/User.js";
+import { buildItems, opsFor } from "./notificationPayload.js";
+export { buildItems, opsFor } from "./notificationPayload.js";
 
 // Eligible person = approved AND not deactivated (FSR-SCH-003).
 export const ELIGIBLE = { isApproved: true, isActive: { $ne: false } };
@@ -9,40 +11,6 @@ export const adminIds = async () => {
   const rows = await User.find({ role: { $in: ["administrator", "superadmin"] }, ...ELIGIBLE }).select("_id");
   return rows.map((u) => String(u._id));
 };
-
-const pick = (v, id) => (typeof v === "function" ? v(id) : v);
-
-// Turns one event into one fully written message per recipient. title / message /
-// public may be functions of the recipient id, for events where people need
-// different wording or the previous assignee must not see task details
-// (FSR-SCH-029).
-export const buildItems = (recipients, payload) => {
-  const unique = [...new Set((recipients ?? []).filter(Boolean).map(String))];
-  const { event, dedupeKey, scheduleId = null, link } = payload;
-  return unique.map((recipient) => ({
-    type: payload.type ?? "schedule", recipient, event, dedupeKey: String(dedupeKey), schedule: scheduleId,
-    title: pick(payload.title, recipient), message: pick(payload.message, recipient),
-    link: link ?? (scheduleId ? `/schedule?task=${scheduleId}` : "/schedule"),
-    public: !!pick(payload.public, recipient),
-  }));
-};
-
-// Each write is an upsert keyed on (recipient, event, dedupeKey), so retrying, a
-// double submit, or two scheduler instances never notify anyone twice.
-export const opsFor = (items) =>
-  items.map((it) => ({
-    updateOne: {
-      filter: { recipient: it.recipient, event: it.event, dedupeKey: String(it.dedupeKey) },
-      update: {
-        $setOnInsert: {
-          type: it.type ?? "schedule", schedule: it.schedule ?? null, title: it.title, message: it.message,
-          link: it.link || (it.schedule ? `/schedule?task=${it.schedule}` : "/schedule"),
-          public: !!it.public, readAt: null,
-        },
-      },
-      upsert: true,
-    },
-  }));
 
 const isDuplicateOnly = (err) =>
   err?.code === 11000 || (err?.writeErrors?.length && err.writeErrors.every((w) => w.code === 11000 || w.err?.code === 11000));
