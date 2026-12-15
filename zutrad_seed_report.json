@@ -2,13 +2,13 @@
   "database": "zutrad_seed_test",
   "accounts": [
     {
-      "email": "taoheed1414@gmail.com",
+      "email": "micheal@gmail.com",
       "role": "superadmin",
       "id": "6b20f2d9e6a8d6aeba0441d6",
       "permissions": []
     },
     {
-      "email": "lewinauthur@gmail.com",
+      "email": "micheal1234@gmail.com",
       "role": "administrator",
       "id": "6b20f2d9e6a8d6aeba0441d9",
       "permissions": [
@@ -27,7 +27,7 @@
       ]
     },
     {
-      "email": "lltaoheedll@gmail.com",
+      "email": "obieze@gmail.com",
       "role": "engineer",
       "id": "6b20f2d9e6a8d6aeba0441dc",
       "permissions": [
@@ -38,7 +38,7 @@
       ]
     },
     {
-      "email": "genshinauthur@gmail.com",
+      "email": "obieze1234@gmail.com",
       "role": "management",
       "id": "6b20f2d9e6a8d6aeba0441df",
       "permissions": [
