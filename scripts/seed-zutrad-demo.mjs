@@ -39,6 +39,15 @@ const args=new Set(process.argv.slice(2));
 if([...args].some(a=>!['--reset-demo','--second-superadmin'].includes(a))) throw Error('Unsupported argument.');
 if(process.env.NODE_ENV==='production') throw Error('Demo seed is not for production.');
 if(!password||password.length<8) throw Error('Set ZUTRAD_SEED_PASSWORD to your local test password (minimum 8 characters).');
+// Optional: ZUTRAD_DEMO_EMAILS_JSON={"superadmin":"..","administrator":"..","engineer":"..","management":".."}
+// lets each developer choose their own demo login emails. Roles not given keep the defaults below.
+let emailOverrides={};
+try{emailOverrides=JSON.parse(process.env.ZUTRAD_DEMO_EMAILS_JSON||'{}');}catch{throw Error('ZUTRAD_DEMO_EMAILS_JSON is not valid JSON.');}
+const emailFor=(role,fallback)=>{
+  const e=emailOverrides[role]; if(e===undefined)return fallback;
+  if(typeof e!=='string'||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e.trim()))throw Error(`Invalid demo email for ${role}.`);
+  return e.trim().toLowerCase();
+};
 const marker='zutrad_demo_seed_v010';
 const second=args.has('--second-superadmin');
 const manifest={database:DB,accounts:[],reports:[],schedules:[],store:[],supplies:[],checks:[],limitations:[]};
@@ -72,12 +81,13 @@ async function main(){
   for(const model of Object.values(mongoose.models)) await model.init();
   await ensureMachineCategories(); await ensureSerialCounters(); await initializeSerialMigrationGate();
   const specs=[
-    ['taoheed1414@gmail.com','Super','Admin','superadmin',[]],
-    ['lewinauthur@gmail.com','Demo','Admin','administrator',['store','supply','maintenance','reports','reportSubmit','reportExport','store:import','store:export','supply:import','supply:export','schedule:import','schedule:export']],
-    ['lltaoheedll@gmail.com','Demo','Engineer','engineer',['reports','maintenance','reportSubmit','schedule:export']],
-    ['genshinauthur@gmail.com','Demo','Management','management',['reports','supply','reportSubmit','supply:export']],
+    [emailFor('superadmin','taoheed1414@gmail.com'),'Super','Admin','superadmin',[]],
+    [emailFor('administrator','lewinauthur@gmail.com'),'Demo','Admin','administrator',['store','supply','maintenance','reports','reportSubmit','reportExport','store:import','store:export','supply:import','supply:export','schedule:import','schedule:export']],
+    [emailFor('engineer','lltaoheedll@gmail.com'),'Demo','Engineer','engineer',['reports','maintenance','reportSubmit','schedule:export']],
+    [emailFor('management','genshinauthur@gmail.com'),'Demo','Management','management',['reports','supply','reportSubmit','supply:export']],
   ];
   if(second)specs.push(['second-superadmin@example.test','Second','Reviewer','superadmin',[]]);
+  if(new Set(specs.map(x=>x[0])).size!==specs.length)throw Error('Each demo account needs a different email address.');
   const users=[];
   for(const [email,firstName,surname,role,permissions] of specs){
     const user=await User.create({email,firstName,surname,role,permissions,passwordHash:await bcrypt.hash(password,10),isApproved:true,isActive:true,isFirstLogin:false,settings:{notifSupply:true}});

@@ -2,15 +2,15 @@
   "database": "zutrad_seed_test",
   "accounts": [
     {
-      "email": "taoheed1414@gmail.com",
+      "email": "micheal@gmail.com",
       "role": "superadmin",
-      "id": "6b201e37d770de48f0e633a3",
+      "id": "6b20f560d42cb80930f9cf79",
       "permissions": []
     },
     {
-      "email": "lewinauthur@gmail.com",
+      "email": "micheal1234@gmail.com",
       "role": "administrator",
-      "id": "6b201e37d770de48f0e633a6",
+      "id": "6b20f560d42cb80930f9cf7c",
       "permissions": [
         "store",
         "supply",
@@ -27,9 +27,9 @@
       ]
     },
     {
-      "email": "lltaoheedll@gmail.com",
+      "email": "obieze@gmail.com",
       "role": "engineer",
-      "id": "6b201e38d770de48f0e633a9",
+      "id": "6b20f560d42cb80930f9cf7f",
       "permissions": [
         "reports",
         "maintenance",
@@ -38,9 +38,9 @@
       ]
     },
     {
-      "email": "genshinauthur@gmail.com",
+      "email": "obieze1234@gmail.com",
       "role": "management",
-      "id": "6b201e38d770de48f0e633ac",
+      "id": "6b20f560d42cb80930f9cf82",
       "permissions": [
         "reports",
         "supply",
@@ -52,67 +52,67 @@
   "reports": [
     {
       "name": "Pending engineer report",
-      "id": "6b201e38d770de48f0e633c3",
+      "id": "6b20f560d42cb80930f9cf99",
       "status": "pending",
       "archived": false
     },
     {
       "name": "Pending management report",
-      "id": "6b201e38d770de48f0e633c6",
+      "id": "6b20f560d42cb80930f9cf9c",
       "status": "pending",
       "archived": false
     },
     {
       "name": "Approved report",
-      "id": "6b201e38d770de48f0e633c9",
+      "id": "6b20f560d42cb80930f9cf9f",
       "status": "approved",
       "archived": false
     },
     {
       "name": "Rejected report",
-      "id": "6b201e38d770de48f0e633cc",
+      "id": "6b20f560d42cb80930f9cfa2",
       "status": "rejected",
       "archived": false
     },
     {
       "name": "Withdrawn report",
-      "id": "6b201e38d770de48f0e633cf",
+      "id": "6b20f560d42cb80930f9cfa5",
       "status": "withdrawn",
       "archived": false
     },
     {
       "name": "Corrected version awaiting review",
-      "id": "6b201e38d770de48f0e633d2",
+      "id": "6b20f560d42cb80930f9cfa8",
       "status": "pending",
       "archived": false
     },
     {
       "name": "Resubmission of rejected report",
-      "id": "6b201e38d770de48f0e633d5",
+      "id": "6b20f560d42cb80930f9cfab",
       "status": "pending",
       "archived": false
     },
     {
       "name": "Archived approved report",
-      "id": "6b201e38d770de48f0e633d8",
+      "id": "6b20f560d42cb80930f9cfae",
       "status": "approved",
       "archived": true
     },
     {
       "name": "Archived legal hold",
-      "id": "6b201e38d770de48f0e633db",
+      "id": "6b20f560d42cb80930f9cfb1",
       "status": "rejected",
       "archived": true
     },
     {
       "name": "Archived tax record",
-      "id": "6b201e38d770de48f0e633de",
+      "id": "6b20f560d42cb80930f9cfb4",
       "status": "approved",
       "archived": true
     },
     {
       "name": "Deletion request awaiting independent review",
-      "id": "6b201e38d770de48f0e633e1",
+      "id": "6b20f560d42cb80930f9cfb7",
       "status": "approved",
       "archived": true
     }
@@ -120,67 +120,67 @@
   "schedules": [
     {
       "name": "Upcoming maintenance",
-      "id": "6b201e38d770de48f0e633e4",
+      "id": "6b20f560d42cb80930f9cfba",
       "status": "pending",
       "awaitingApproval": false
     },
     {
       "name": "Due today",
-      "id": "6b201e38d770de48f0e633e9",
+      "id": "6b20f560d42cb80930f9cfbf",
       "status": "pending",
       "awaitingApproval": false
     },
     {
       "name": "Overdue task",
-      "id": "6b201e38d770de48f0e633ee",
+      "id": "6b20f560d42cb80930f9cfc4",
       "status": "pending",
       "awaitingApproval": false
     },
     {
       "name": "Awaiting completion approval",
-      "id": "6b201e38d770de48f0e633f4",
+      "id": "6b20f560d42cb80930f9cfca",
       "status": "pending",
       "awaitingApproval": true
     },
     {
       "name": "Completion returned",
-      "id": "6b201e38d770de48f0e633fc",
+      "id": "6b20f560d42cb80930f9cfd2",
       "status": "pending",
       "awaitingApproval": false
     },
     {
       "name": "Completed on time",
-      "id": "6b201e38d770de48f0e63402",
+      "id": "6b20f560d42cb80930f9cfd8",
       "status": "completed",
       "awaitingApproval": false
     },
     {
       "name": "Completed late",
-      "id": "6b201e38d770de48f0e6340c",
+      "id": "6b20f560d42cb80930f9cfe2",
       "status": "completed",
       "awaitingApproval": false
     },
     {
       "name": "Archived completed task",
-      "id": "6b201e38d770de48f0e63416",
+      "id": "6b20f560d42cb80930f9cfec",
       "status": "completed",
       "awaitingApproval": false
     },
     {
       "name": "Replacement task",
-      "id": "6b201e39d770de48f0e6341f",
+      "id": "6b20f560d42cb80930f9cff5",
       "status": "pending",
       "awaitingApproval": false
     },
     {
       "name": "Correction proposed",
-      "id": "6b201e39d770de48f0e63424",
+      "id": "6b20f560d42cb80930f9cffa",
       "status": "pending",
       "awaitingApproval": false
     },
     {
       "name": "Cancellation proposed",
-      "id": "6b201e39d770de48f0e6342b",
+      "id": "6b20f560d42cb80930f9d001",
       "status": "pending",
       "awaitingApproval": false
     }
@@ -189,154 +189,154 @@
     {
       "name": "Healthy General Stock part",
       "code": "DEMO-NORMAL",
-      "item": "6b201e39d770de48f0e6343b",
-      "allocation": "6b201e39d770de48f0e6343e",
+      "item": "6b20f560d42cb80930f9d011",
+      "allocation": "6b20f560d42cb80930f9d014",
       "serial": "MC-0001"
     },
     {
       "name": "Low stock spare",
       "code": "DEMO-LOW",
-      "item": "6b201e39d770de48f0e6344f",
-      "allocation": "6b201e39d770de48f0e63452",
+      "item": "6b20f561d42cb80930f9d025",
+      "allocation": "6b20f561d42cb80930f9d028",
       "serial": "MC-0002"
     },
     {
       "name": "Out of stock",
       "code": "DEMO-ZERO",
-      "item": "6b201e39d770de48f0e63463",
-      "allocation": "6b201e39d770de48f0e63466",
+      "item": "6b20f561d42cb80930f9d039",
+      "allocation": "6b20f561d42cb80930f9d03c",
       "serial": "HT-0001"
     },
     {
       "name": "Ink consumable",
       "code": "DEMO-INK",
-      "item": "6b201e39d770de48f0e63477",
-      "allocation": "6b201e39d770de48f0e6347a",
+      "item": "6b20f561d42cb80930f9d04d",
+      "allocation": "6b20f561d42cb80930f9d050",
       "serial": "HT-0002"
     },
     {
       "name": "Low consumable stock",
       "code": "DEMO-LOW-INK",
-      "item": "6b201e39d770de48f0e63489",
-      "allocation": "6b201e39d770de48f0e6348c",
+      "item": "6b20f561d42cb80930f9d05f",
+      "allocation": "6b20f561d42cb80930f9d062",
       "serial": "MC-0003"
     },
     {
       "name": "Client-owned main part",
       "code": "DEMO-OWN",
-      "item": "6b201e39d770de48f0e6349c",
-      "allocation": "6b201e39d770de48f0e6349f",
+      "item": "6b20f561d42cb80930f9d072",
+      "allocation": "6b20f561d42cb80930f9d075",
       "serial": "MC-0004"
     },
     {
       "name": "Client-owned borrowable spare",
       "code": "DEMO-BORROW",
-      "item": "6b201e39d770de48f0e634b2",
-      "allocation": "6b201e39d770de48f0e634b5",
+      "item": "6b20f561d42cb80930f9d088",
+      "allocation": "6b20f561d42cb80930f9d08b",
       "serial": "MC-0005"
     },
     {
       "name": "Machine assigned main part",
       "code": "DEMO-ASSIGNED",
-      "item": "6b201e39d770de48f0e634c8",
-      "allocation": "6b201e39d770de48f0e634cb",
+      "item": "6b20f561d42cb80930f9d09e",
+      "allocation": "6b20f561d42cb80930f9d0a1",
       "serial": "MC-0006"
     },
     {
       "name": "Archived zero stock item",
       "code": "DEMO-ARCHIVED",
-      "item": "6b201e39d770de48f0e634e7",
-      "allocation": "6b201e39d770de48f0e634ea",
+      "item": "6b20f561d42cb80930f9d0bd",
+      "allocation": "6b20f561d42cb80930f9d0c0",
       "serial": "BC-0001"
     },
     {
       "name": "Savema spare",
       "code": "DEMO-Savema",
-      "item": "6b201e39d770de48f0e634fe",
-      "allocation": "6b201e39d770de48f0e63501",
+      "item": "6b20f561d42cb80930f9d0d4",
+      "allocation": "6b20f561d42cb80930f9d0d7",
       "serial": "SVM-0001"
     },
     {
       "name": "Sojet spare",
       "code": "DEMO-Sojet",
-      "item": "6b201e39d770de48f0e63512",
-      "allocation": "6b201e39d770de48f0e63515",
+      "item": "6b20f561d42cb80930f9d0e8",
+      "allocation": "6b20f561d42cb80930f9d0eb",
       "serial": "SJ-0001"
     },
     {
       "name": "EIDOS spare",
       "code": "DEMO-EIDOS",
-      "item": "6b201e39d770de48f0e63526",
-      "allocation": "6b201e39d770de48f0e63529",
+      "item": "6b20f561d42cb80930f9d0fc",
+      "allocation": "6b20f561d42cb80930f9d0ff",
       "serial": "ED-0001"
     },
     {
       "name": "Markem-Imaje spare",
       "code": "DEMO-MarkemImaje",
-      "item": "6b201e39d770de48f0e6353a",
-      "allocation": "6b201e39d770de48f0e6353d",
+      "item": "6b20f561d42cb80930f9d110",
+      "allocation": "6b20f561d42cb80930f9d113",
       "serial": "MI-0001"
     }
   ],
   "supplies": [
     {
       "name": "pending",
-      "id": "6b201e39d770de48f0e63553",
-      "approval": "6b201e39d770de48f0e63557",
+      "id": "6b20f561d42cb80930f9d129",
+      "approval": "6b20f561d42cb80930f9d12d",
       "status": "pending_approval"
     },
     {
       "name": "rejected",
-      "id": "6b201e39d770de48f0e63566",
-      "approval": "6b201e39d770de48f0e6356a",
+      "id": "6b20f561d42cb80930f9d13c",
+      "approval": "6b20f561d42cb80930f9d140",
       "status": "rejected"
     },
     {
       "name": "withdrawn",
-      "id": "6b201e39d770de48f0e63581",
-      "approval": "6b201e3ad770de48f0e63585",
+      "id": "6b20f561d42cb80930f9d157",
+      "approval": "6b20f561d42cb80930f9d15b",
       "status": "withdrawn"
     },
     {
       "name": "expired",
-      "id": "6b201e3ad770de48f0e6359d",
-      "approval": "6b201e3ad770de48f0e635a1",
+      "id": "6b20f561d42cb80930f9d173",
+      "approval": "6b20f561d42cb80930f9d177",
       "status": "expired"
     },
     {
       "name": "general multi-line posted",
-      "id": "6b201e3ad770de48f0e635bb",
-      "approval": "6b201e3ad770de48f0e635c0",
+      "id": "6b20f561d42cb80930f9d191",
+      "approval": "6b20f561d42cb80930f9d196",
       "status": "posted"
     },
     {
       "name": "own allocation posted",
-      "id": "6b201e3ad770de48f0e635fa",
-      "approval": "6b201e3ad770de48f0e635fe",
+      "id": "6b20f561d42cb80930f9d1d0",
+      "approval": "6b20f561d42cb80930f9d1d4",
       "status": "posted"
     },
     {
       "name": "open borrowing",
-      "id": "6b201e3ad770de48f0e63634",
-      "approval": "6b201e3ad770de48f0e63638",
+      "id": "6b20f561d42cb80930f9d20a",
+      "approval": "6b20f561d42cb80930f9d20e",
       "status": "posted"
     },
     {
       "name": "partially repaid borrowing",
-      "id": "6b201e3ad770de48f0e63679",
-      "approval": "6b201e3ad770de48f0e6367d",
+      "id": "6b20f561d42cb80930f9d24f",
+      "approval": "6b20f561d42cb80930f9d253",
       "status": "posted"
     },
     {
       "name": "fully repaid borrowing",
-      "id": "6b201e3ad770de48f0e636be",
-      "approval": "6b201e3ad770de48f0e636c2",
+      "id": "6b20f561d42cb80930f9d294",
+      "approval": "6b20f561d42cb80930f9d298",
       "status": "posted"
     },
     {
       "name": "machine borrowing",
-      "id": "6b201e3bd770de48f0e63705",
-      "approval": "6b201e3bd770de48f0e63709",
+      "id": "6b20f561d42cb80930f9d2db",
+      "approval": "6b20f561d42cb80930f9d2df",
       "status": "posted"
     }
   ],
@@ -345,38 +345,38 @@
     "Password hash verifies for administrator",
     "Password hash verifies for engineer",
     "Password hash verifies for management",
-    "Allocation 6b201e39d770de48f0e6343e available movement sum",
-    "Allocation 6b201e39d770de48f0e6343e assignment sum",
-    "Allocation 6b201e39d770de48f0e63452 available movement sum",
-    "Allocation 6b201e39d770de48f0e63452 assignment sum",
-    "Allocation 6b201e39d770de48f0e63466 available movement sum",
-    "Allocation 6b201e39d770de48f0e63466 assignment sum",
-    "Allocation 6b201e39d770de48f0e6347a available movement sum",
-    "Allocation 6b201e39d770de48f0e6347a assignment sum",
-    "Allocation 6b201e39d770de48f0e6348c available movement sum",
-    "Allocation 6b201e39d770de48f0e6348c assignment sum",
-    "Allocation 6b201e39d770de48f0e6349f available movement sum",
-    "Allocation 6b201e39d770de48f0e6349f assignment sum",
-    "Allocation 6b201e39d770de48f0e634b5 available movement sum",
-    "Allocation 6b201e39d770de48f0e634b5 assignment sum",
-    "Allocation 6b201e39d770de48f0e634cb available movement sum",
-    "Allocation 6b201e39d770de48f0e634cb assignment sum",
-    "Allocation 6b201e39d770de48f0e634ea available movement sum",
-    "Allocation 6b201e39d770de48f0e634ea assignment sum",
-    "Allocation 6b201e39d770de48f0e63501 available movement sum",
-    "Allocation 6b201e39d770de48f0e63501 assignment sum",
-    "Allocation 6b201e39d770de48f0e63515 available movement sum",
-    "Allocation 6b201e39d770de48f0e63515 assignment sum",
-    "Allocation 6b201e39d770de48f0e63529 available movement sum",
-    "Allocation 6b201e39d770de48f0e63529 assignment sum",
-    "Allocation 6b201e39d770de48f0e6353d available movement sum",
-    "Allocation 6b201e39d770de48f0e6353d assignment sum",
-    "Allocation 6b201e39d770de48f0e63545 available movement sum",
-    "Allocation 6b201e39d770de48f0e63545 assignment sum",
-    "Obligation 6b201e3ad770de48f0e63656 debt balance",
-    "Obligation 6b201e3ad770de48f0e6369b debt balance",
-    "Obligation 6b201e3ad770de48f0e636e0 debt balance",
-    "Obligation 6b201e3bd770de48f0e63731 debt balance",
+    "Allocation 6b20f560d42cb80930f9d014 available movement sum",
+    "Allocation 6b20f560d42cb80930f9d014 assignment sum",
+    "Allocation 6b20f561d42cb80930f9d028 available movement sum",
+    "Allocation 6b20f561d42cb80930f9d028 assignment sum",
+    "Allocation 6b20f561d42cb80930f9d03c available movement sum",
+    "Allocation 6b20f561d42cb80930f9d03c assignment sum",
+    "Allocation 6b20f561d42cb80930f9d050 available movement sum",
+    "Allocation 6b20f561d42cb80930f9d050 assignment sum",
+    "Allocation 6b20f561d42cb80930f9d062 available movement sum",
+    "Allocation 6b20f561d42cb80930f9d062 assignment sum",
+    "Allocation 6b20f561d42cb80930f9d075 available movement sum",
+    "Allocation 6b20f561d42cb80930f9d075 assignment sum",
+    "Allocation 6b20f561d42cb80930f9d08b available movement sum",
+    "Allocation 6b20f561d42cb80930f9d08b assignment sum",
+    "Allocation 6b20f561d42cb80930f9d0a1 available movement sum",
+    "Allocation 6b20f561d42cb80930f9d0a1 assignment sum",
+    "Allocation 6b20f561d42cb80930f9d0c0 available movement sum",
+    "Allocation 6b20f561d42cb80930f9d0c0 assignment sum",
+    "Allocation 6b20f561d42cb80930f9d0d7 available movement sum",
+    "Allocation 6b20f561d42cb80930f9d0d7 assignment sum",
+    "Allocation 6b20f561d42cb80930f9d0eb available movement sum",
+    "Allocation 6b20f561d42cb80930f9d0eb assignment sum",
+    "Allocation 6b20f561d42cb80930f9d0ff available movement sum",
+    "Allocation 6b20f561d42cb80930f9d0ff assignment sum",
+    "Allocation 6b20f561d42cb80930f9d113 available movement sum",
+    "Allocation 6b20f561d42cb80930f9d113 assignment sum",
+    "Allocation 6b20f561d42cb80930f9d11b available movement sum",
+    "Allocation 6b20f561d42cb80930f9d11b assignment sum",
+    "Obligation 6b20f561d42cb80930f9d22c debt balance",
+    "Obligation 6b20f561d42cb80930f9d271 debt balance",
+    "Obligation 6b20f561d42cb80930f9d2b6 debt balance",
+    "Obligation 6b20f561d42cb80930f9d307 debt balance",
     "Four requested roles exist",
     "Supply status pending_approval",
     "Supply status rejected",
@@ -392,19 +392,19 @@
   ],
   "clients": [
     {
-      "id": "6b201e38d770de48f0e633af",
+      "id": "6b20f560d42cb80930f9cf85",
       "name": "Demo Alpha Packaging"
     },
     {
-      "id": "6b201e38d770de48f0e633b4",
+      "id": "6b20f560d42cb80930f9cf8a",
       "name": "Demo Beta Foods"
     },
     {
-      "id": "6b201e38d770de48f0e633b9",
+      "id": "6b20f560d42cb80930f9cf8f",
       "name": "Demo Gamma Logistics"
     },
     {
-      "id": "6b201e38d770de48f0e633be",
+      "id": "6b20f560d42cb80930f9cf94",
       "name": "Demo Inactive Client"
     }
   ],

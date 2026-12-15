@@ -23,3 +23,10 @@
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
+
+# local Mongo data + log (created by npm run dev)
+/.mongo-data
+mongod-zutrad.log
+
+/.mongo-data
+mongod-zutrad.log

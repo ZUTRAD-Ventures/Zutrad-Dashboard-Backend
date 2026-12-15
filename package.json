@@ -4,7 +4,10 @@
   "description": "Minimal backend for Zutrad",
   "main": "server.js",
   "scripts": {
+    "prestart": "node scripts/ensure-mongo.mjs",
     "start": "node server.js",
+    "setup:db": "node scripts/setup-local-db.mjs",
+    "predev": "node scripts/ensure-mongo.mjs",
     "dev": "nodemon server.js",
     "test": "node --test --test-concurrency=1 tests/*.test.js",
     "migrate:supply": "node scripts/migrate-supply-approvals.js",
