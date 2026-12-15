@@ -1,10 +1,15 @@
-Open GUIDE.md first (in VS Code). It explains everything, step by step.
+Copy into Zutrad-Dashboard-Backend (overwrite package.json):
 
-Files in this update:
-  package.json                  adds: npm run setup:db, and auto-start of MongoDB before npm run dev
-  .gitignore                    ignores the local Mongo data and log
-  .env.example.local            template for a teammate's own .env
-  scripts/ensure-mongo.mjs      starts MongoDB + replica set automatically
-  scripts/setup-local-db.mjs    one-time: creates demo database, asks for YOUR 4 emails + ONE shared password
-  scripts/seed-zutrad-demo.mjs  your seed script, patched to accept custom emails (defaults unchanged if none given)
-  scripts/reset-fresh-db.mjs    optional helper: inspect / drop the local test database
+  update\package.json                -> Zutrad-Dashboard-Backend\package.json
+  update\scripts\ensure-mongo.mjs    -> Zutrad-Dashboard-Backend\scripts\ensure-mongo.mjs
+  update\scripts\reset-fresh-db.mjs  -> Zutrad-Dashboard-Backend\scripts\reset-fresh-db.mjs
+
+Normal use (after setup):  npm run dev     (MongoDB starts automatically)
+
+ONE-TIME demo data load (stop the backend first, Ctrl+C):
+
+  node scripts/reset-fresh-db.mjs            (shows what is in the DB, changes nothing)
+  node scripts/reset-fresh-db.mjs --yes      (only if it is empty: drops it)
+  $env:ZUTRAD_SEED_PASSWORD = 'your-password'
+  node scripts/seed-zutrad-demo.mjs
+  npm run dev
