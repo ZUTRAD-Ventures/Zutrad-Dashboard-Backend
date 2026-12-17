@@ -39,11 +39,13 @@ export function removalBlocker(entry,file){
     return {code:'EVIDENCE_REQUIRED',message:'This is the only source evidence for a supply dated more than 30 days back. Add the replacement evidence first, then remove this file.'};
   return null;
 }
-export async function inspectAttachment(file){
+export async function inspectAttachment(file,timer){
   const result=await verifyFileContent(file.path,file.originalname);
+  timer?.mark('content-check');
   if(!result.ok)throw fail(422,'FILE_REJECTED',result.reason);
   file.mimetype=result.mime;
   let scan;try{scan=await scanFile(file.path);}catch{throw fail(503,'SCAN_FAILED',`Unable to scan ${file.originalname}; no file was accepted.`);}
+  timer?.mark('malware-scan');
   if(scan.status!=='clean')throw fail(422,'FILE_INFECTED',`${file.originalname} failed the malware check.`);
   file.scanStatus='clean';return file;
 }

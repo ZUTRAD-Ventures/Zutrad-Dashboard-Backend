@@ -26,6 +26,10 @@ const acme = await M.Client.create({ companyName: "Acme Ltd", machines: [
 const other = await M.Client.create({ companyName: "Other Co", machines: [{ serialNumber: "OT-1", machine: "Macsa ID", usageStatus: "main" }] });
 const mid = (client, serial) => String(client.machines.find((m) => m.serialNumber === serial)._id);
 
+// Legacy-style ledger rows (no obligation / approval / allocation references). The model rejects such rows for NEW events, but says
+// "Historical rows are read as-is", and Store views must keep reading them, so the tests seed them below the model validator.
+const legacyLedger = (docs) => M.SupplyLedger.collection.insertMany([].concat(docs).map((d) => ({ relatedSupply: null, relatedLine: null, note: "", movements: [], sourceKind: "", ...d, createdAt: new Date() })));
+
 console.log("Registration rules: FSR-STO-004, 057, 060, 034");
 await test("[FSR-STO-057] a Part must have Main or Spare; there is no silent default", async () => {
   const r = await call("e1", "POST", "/store", { itemType: "Part", stockCode: code(), description: "Ribbon", machine: "Macsa ID", quantity: 1 });
@@ -364,9 +368,9 @@ await test("[FSR-STO-010] archive: Super Admin only, needs confirmation, blocked
   assert.equal(blocked.status, 409); assert.ok(blocked.body.blockers.some((b) => b.code === "STOCK_REMAINS") && blocked.body.blockers.some((b) => b.code === "ASSIGNMENTS_REMAIN"));
   await M.StockAllocation.updateOne({ _id: p.allocationId }, { $set: { quantity: 0, assignedQuantity: 0 } });
   await M.PartAssignment.updateMany({ item: p.itemId }, { $set: { quantity: 0 } });
-  await M.SupplyLedger.create({ client: acme._id, serialNumber: p.serialNumber, goodsSupplied: "x", qtyChange: -2, type: "borrowed_out", createdBy: U.sa1._id });
+  await legacyLedger({ client: acme._id, serialNumber: p.serialNumber, goodsSupplied: "x", qtyChange: -2, type: "borrowed_out", createdBy: U.sa1._id });
   assert.ok((await call("sa1", "POST", `/store/${p.itemId}/archive`, { confirmed: true })).body.blockers.some((b) => b.code === "OBLIGATIONS_REMAIN"));
-  await M.SupplyLedger.deleteMany({ serialNumber: p.serialNumber });
+  await M.SupplyLedger.collection.deleteMany({ serialNumber: p.serialNumber }); // ledger rows are immutable through the model; these were seeded below it
   ok(await call("sa1", "POST", `/store/${p.itemId}/archive`, { confirmed: true, reason: "Obsolete" }), 200);
   const active = (await call("e1", "GET", "/store/list?pageSize=100")).body.rows; assert.ok(!active.some((r) => r.itemId === p.itemId));
   const arch = (await call("e1", "GET", "/store/list?status=archived")).body.rows; assert.ok(arch.some((r) => r.itemId === p.itemId && r.archived));
@@ -479,14 +483,14 @@ await test("[FSR-STO-051][FSR-STO-057][FSR-STO-059] legacy data: nothing is renu
   assert.ok(preview.serialDiscrepancies.some((d) => d.code === "MALFORMED_SERIAL" && d.serial === "SN-1001"));
   assert.ok(preview.serialDiscrepancies.some((d) => d.code === "PREFIX_MISMATCH" && d.serial === "BC-0042"));
   assert.equal(preview.issuanceWillBeBlocked, true);
-  const res = ok(await call("sa1", "POST", "/store/migration/apply"), 200);
+  const res = ok(await call("sa1", "POST", "/store/migration/apply", { confirmed: true }), 200);
   assert.equal(res.issuanceBlocked, true); assert.ok(res.quarantined >= 3); assert.equal(res.confirmed, 1);
   assert.ok((await M.Counter.findById("serial:MC").lean()).seq >= 901);
   assert.equal((await M.StoreItem.findOne({ stockCode: "LEG-2" }).lean()).serialNumber, "SN-1001");  // never renumbered
   assert.equal((await M.StoreItem.findOne({ stockCode: "LEG-4" }).lean()).classification, undefined); // consumables carry none
   assert.equal((await M.StoreItem.findOne({ stockCode: "LEG-5" }).lean()).classificationStatus, "confirmed"); // proven by history
   assert.equal((await M.StoreItem.findOne({ stockCode: "LEG-1" }).lean()).classificationStatus, "pending_review");
-  const again = ok(await call("sa1", "POST", "/store/migration/apply"), 200); assert.equal(again.reserved, 0); // idempotent
+  const again = ok(await call("sa1", "POST", "/store/migration/apply", { confirmed: true }), 200); assert.equal(again.reserved, 0); // idempotent
   assert.equal((await part("e1")).body.code, "SERIAL_ISSUANCE_BLOCKED");                      // FSR-STO-051
   assert.equal((await upload("e1", csvOf([["Part", "", code("Q"), "Blocked", "Macsa ID", "", "Main", "", 1, ""]]))).status, 201);
   const queue = ok(await call("sa1", "GET", "/store/exceptions?status=open"), 200);
@@ -511,8 +515,8 @@ await test("[FSR-STO-051][FSR-STO-057][FSR-STO-059] legacy data: nothing is renu
 console.log("Owed stock: FSR-STO-024..026");
 await test("[FSR-STO-024][FSR-STO-026] the Store owed view uses the same ledger as Supply and supports the required filters", async () => {
   const p = ok(await part("e1", { stockCode: code("OWE"), quantity: 5 }));
-  await M.SupplyLedger.create([{ client: acme._id, serialNumber: p.serialNumber, goodsSupplied: "Ribbon", qtyChange: -3, type: "borrowed_out", createdBy: U.sa1._id }, { client: other._id, serialNumber: p.serialNumber, goodsSupplied: "Ribbon", qtyChange: -2, type: "borrowed_out", createdBy: U.sa1._id }]);
-  const supply = (await call("e1", "GET", "/supply/owed")).body.filter((r) => r.serialNumber === p.serialNumber);
+  await legacyLedger([{ client: acme._id, serialNumber: p.serialNumber, goodsSupplied: "Ribbon", qtyChange: -3, type: "borrowed_out", sourceAllocation: new mongoose.Types.ObjectId(p.allocationId), createdBy: U.sa1._id }, { client: other._id, serialNumber: p.serialNumber, goodsSupplied: "Ribbon", qtyChange: -2, type: "borrowed_out", sourceAllocation: new mongoose.Types.ObjectId(p.allocationId), createdBy: U.sa1._id }]);
+  const supply = (await call("admin", "GET", "/supply/owed")).body.filter((r) => r.serialNumber === p.serialNumber);
   const store = (await call("e1", "GET", `/store/owed?part=${p.serialNumber}`)).body;
   assert.equal(store.totalOwed, supply.reduce((s, r) => s + r.owed, 0)); assert.equal(store.rows.length, 2);
   assert.equal((await call("e1", "GET", `/store/owed?part=${p.serialNumber}&client=Acme%20Ltd`)).body.totalOwed, 3);

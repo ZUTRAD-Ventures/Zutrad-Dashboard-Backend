@@ -20,6 +20,7 @@ import { deliver } from "../../utils/outbox.js";
 import SupplyApproval from "../../models/SupplyApproval.js";
 import { requireStockTransaction } from "./allocationContract.js";
 import { runStockAtomic as runAtomic } from "../../utils/atomic.js";
+import { assertReconciled } from "./reconcile.js";
 import { approverProblem, fail, needText } from "../../utils/supplyRules.js";
 import { approvalSources } from "./approvalSources.js";
 import { audit, insertOne, so, evidenceOf } from "./context.js";
@@ -114,6 +115,7 @@ export const decideRequest = async (approvalId, decision, note, actor) => {
     if (decision === "approve") {
       const result = await handler.approve(ctx, claimed);
       await SupplyApproval.updateOne({ _id: approval._id }, { $set: { result: result ?? null } }, so(ctx));
+      await assertReconciled(ctx, { approvalId: approval._id }); // NFSR-SUP-001: roll back if records disagree
     } else if (handler.reject) {
       await handler.reject(ctx, claimed);
     }

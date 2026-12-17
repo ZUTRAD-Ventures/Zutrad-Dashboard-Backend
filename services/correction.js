@@ -19,7 +19,7 @@ import mongoose from "mongoose";
 import { lowStockView } from "../utils/lowStock.js";
 import { normalizeStockCode } from "../utils/normalize.js";
 import { resolveActiveMachine, resolveMachine } from "../utils/machineCatalog.js";
-import { allocateSerials, reserveSerials } from "../utils/serial.js";
+import { allocateSerials, reserveSerials } from "./serialAllocator.js";
 import { validateStockCode } from "../utils/storeValidation.js";
 import { archiveItem, archiveBlockers } from "./archive.js";
 import { assertIssuanceOpen } from "./itemCreation.js";

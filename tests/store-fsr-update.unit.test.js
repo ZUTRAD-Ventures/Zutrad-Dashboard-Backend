@@ -160,7 +160,7 @@ test("FSR-STO-063..066: assignment eligibility rules", () => {
   const cat = resolveMachine("Macsa ID").id;
   const client = { _id: "c1", isActive: true };
   const machine = { _id: "m1", machine: "Macsa ID", usageStatus: "main" };
-  const part = { itemType: "Part", machineCategory: cat };
+  const part = { itemType: "Part", machineCategory: cat, classificationStatus: "confirmed" }; // a part is assignable only once its Main/Spare is confirmed (FSR-STO-057)
   const base = { part, ownerId: "c1", machine, client };
   assert.equal(checkAssignmentTarget({ ...base, quantity: 1, available: 1 }), null);
   assert.equal(checkAssignmentTarget({ ...base, quantity: 3, available: 2 }).code, "INSUFFICIENT_STOCK");
@@ -169,6 +169,7 @@ test("FSR-STO-063..066: assignment eligibility rules", () => {
   assert.equal(checkAssignmentTarget({ ...base, part: { ...part, itemType: "Consumable" } }).code, "CONSUMABLE_NOT_ASSIGNABLE");
   assert.equal(checkAssignmentTarget({ ...base, ownerId: null }).code, "GENERAL_STOCK_NOT_ASSIGNABLE");
   assert.equal(checkAssignmentTarget({ ...base, part: { ...part, classificationStatus: "pending_review" } }).code, "PART_QUARANTINED");
+  assert.equal(checkAssignmentTarget({ ...base, part: { ...part, classificationStatus: undefined } }).code, "PART_QUARANTINED", "an unconfirmed (missing) status is quarantined too, as in isQuarantined()");
   assert.equal(checkAssignmentTarget({ ...base, client: { _id: "c1", isActive: false } }).code, "MACHINE_INACTIVE");
   assert.equal(isMachineActive({ usageStatus: "spare" }, { isActive: true }), true);
   assert.equal(isMachineActive({ usageStatus: "Not In Use" }, { isActive: true }), false);

@@ -6,7 +6,6 @@ import crypto from "node:crypto";
 import path from "node:path";
 import AuditLog from "../models/AuditLog.js";
 import Client from "../models/Client.js";
-import Counter from "../models/Counter.js";
 import StoreImportBatch from "../models/StoreImportBatch.js";
 import StoreItem from "../models/StoreItem.js";
 import { IMPORT_COLUMNS } from "../config/storeImportColumns.js";
@@ -17,7 +16,7 @@ import { parseCsv, CsvError } from "../utils/csvParse.js";
 import { checkFileLimits, countRows, gridToRows, validateImportRows } from "../utils/importPlan.js";
 import { normalizeStockCode } from "../utils/normalize.js";
 import { normalizeImportSerial, prefixForMachine } from "../utils/serialFormat.js";
-import { takenAmong } from "../utils/serial.js";
+import { readCounters, takenAmong } from "./serialAllocator.js";
 import { readXlsx, writeXlsx, XlsxError } from "../utils/xlsxLite.js";
 import { runStockAtomic as runAtomic } from "../utils/atomic.js";
 import { commitImportRows } from "./itemCreation.js";
@@ -56,8 +55,7 @@ export const buildImportContext = async (parsedRows, { defaultMachine = "", sess
   }
   const taken = await takenAmong([...candidateSerials], { session });
   const clients = await withSession(Client.find({}).select("companyName isActive machines").lean(), session);
-  const counters = {};
-  for (const c of await withSession(Counter.find({ _id: /^serial:/ }).lean(), session)) counters[c._id.slice(7)] = c.seq;
+  const counters = await readCounters({ session });
   return { defaultMachine, existingStockKeys: new Set(existing.map((e) => e.stockCodeKey)), takenSerials: new Set(taken), clients, counters };
 };
 

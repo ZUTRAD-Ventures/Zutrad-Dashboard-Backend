@@ -17,7 +17,7 @@ import { toCsv } from "../utils/csv.js";
 import { verifyToken, requirePermission, requireAnyPermission, requireAdmin, requireSuperAdmin } from "../middleware/auth.js";
 import { requireCapability } from "../middleware/storeAuth.js";
 import { hasCapability, PAGE_SIZES } from "../config/storePolicy.js";
-import { peekNextSerial } from "../utils/serial.js";
+import { peekNextSerial, serialLockKey } from "../services/serialAllocator.js";
 import { prefixForMachine } from "../utils/serialFormat.js";
 import { MACHINE_TYPES, activeCategories, resolveActiveMachine, resolveMachine, canonicalMachine } from "../utils/machineCatalog.js";
 import { runListQuery, parseListParams, filterRows, sortRows } from "../utils/storeQuery.js";
@@ -32,10 +32,12 @@ import { reconcileLowStock } from "../services/lowStockService.js";
 import { applyCorrection, requestCorrection } from "../services/correction.js";
 import { archiveItem, restoreItem } from "../services/archive.js";
 import { owedUnitsByAllocation } from "../services/owed.js";
+import { createFreshCoalescer } from "../utils/freshCoalescer.js";
 import { refreshCatalogIfStale } from "../services/machineCategories.js";
 import importRouter from "./storeImport.js";
 import assignRouter from "./storeAssign.js";
 import adminRouter from "./storeAdmin.js";
+import { OUTCOMES, withOutcome, failedBody } from "../utils/stockOutcome.js";
 
 const router = express.Router();
 const isPositiveInteger = (value) => Number.isSafeInteger(value) && value > 0;
@@ -43,6 +45,7 @@ const sendError = (res, err, fallback = 400) => {
   const duplicate = err.code === 11000;
   res.status(err.status || (duplicate ? 409 : fallback)).json({
     message: duplicate ? "A stock code or serial number already exists." : err.message,
+    outcome: OUTCOMES.FAILED, committed: false, // NFSR-STO-006
     ...(duplicate ? { code: "DUPLICATE_STOCK_CODE" } : err.code && typeof err.code === "string" ? { code: err.code } : {}),
     ...(err.blockers ? { blockers: err.blockers } : {}),
   });
@@ -89,14 +92,25 @@ const queryContext = async () => {
   return { owedByAllocation, resolveTab: (tab) => resolveMachine(tab)?.id ?? "__unknown_tab__" };
 };
 
+// NFSR-STO-003: rows (with owed units) for ALL owners, built once for every list/export request that
+// is waiting (utils/freshCoalescer.js: a request only gets a load that started after it arrived, so
+// nothing stale is ever served). Scope filtering and the user's query are applied per request below.
+// The shared rows are read-only: runListQuery and filterInScope copy, they never modify.
+const buildPrepared = async (archived) => {
+  const [rows, context] = await Promise.all([loadRows({ archived }), queryContext()]);
+  return { rows: rows.map((r) => ({ ...r, owedQty: context.owedByAllocation.get(String(r.allocationId)) ?? 0 })), context };
+};
+const loadPrepared = { active: createFreshCoalescer(() => buildPrepared(false)), archived: createFreshCoalescer(() => buildPrepared(true)) };
+const preparedFor = (params) => (params.status === "archived" ? loadPrepared.archived() : loadPrepared.active());
+
 // ── GET /store/list - filter, search, stable sort, paging and summary cards ───
 // FSR-STO-012, 013, 014, 070, 071. Summary and counts cover ALL matching rows.
 router.get("/list", verifyToken, requireAnyPermission(["store", "supply"]), async (req, res) => {
   try {
     const params = parseListParams(req.query);
-    const rows = filterInScope(resolveStoreScope(req), await loadRows({ archived: params.status === "archived" }));
-    const context=await queryContext();
-    const result = runListQuery(rows.map(r=>({...r,owedQty:context.owedByAllocation.get(String(r.allocationId))??0})), req.query, context);
+    const prepared = await preparedFor(params);
+    const rows = filterInScope(resolveStoreScope(req), prepared.rows);
+    const result = runListQuery(rows, req.query, prepared.context);
     res.json({ rows: result.rows, total: result.total, page: result.page, pageSize: result.pageSize, pageCount: result.pageCount, rangeStart: result.rangeStart, rangeEnd: result.rangeEnd, summary: result.summary, pageSizes: PAGE_SIZES });
   } catch (err) {
     console.error("[store GET /list]", err);
@@ -109,9 +123,9 @@ router.get("/export", verifyToken, requireCapability("export", "You do not have 
   try {
     const params = parseListParams(req.query);
     const scope = resolveStoreScope(req);
-    const rows = filterInScope(scope, await loadRows({ archived: params.status === "archived" }));
-    const context=await queryContext();
-    const matching=runListQuery(rows.map(r=>({...r,owedQty:context.owedByAllocation.get(String(r.allocationId))??0})),req.query,context).filtered;
+    const prepared = await preparedFor(params);
+    const rows = filterInScope(scope, prepared.rows);
+    const matching = runListQuery(rows, req.query, prepared.context).filtered;
     const header = ["Item Type", "Serial", "Stock Code", "Description", "Machine Type", "Main or Spare", "Manufacturer Part Number", "Owner", "Assigned Machine", "Available Quantity", "Assigned Quantity", "Low Stock", "Status"];
     const body = matching.map((r) => [r.itemType, r.serialNumber, r.stockCode, r.machinePart, r.machine, r.classification ?? "", r.partNumber, r.clientName || "General Stock", r.assignedMachineText, r.quantity, r.assignedQuantity, r.lowStock ? r.lowStockLabel : "", r.archived ? "Archived" : "Active"]);
     await AuditLog.create({
@@ -130,7 +144,7 @@ router.get("/export", verifyToken, requireCapability("export", "You do not have 
 // ── POST /store - register an item (FSR-STO-001, 035, 036, 057, 061) ─────────
 router.post("/", verifyToken, requirePermission("store"), async (req, res) => {
   try {
-    const result = await runAtomic(async (session, undo, ctx) => createInventoryItem(req.body ?? {}, req.userId, session, undo, ctx), { budgetMs: 15000 });
+    const result = await runAtomic(async (session, undo, ctx) => createInventoryItem(req.body ?? {}, req.userId, session, undo, ctx), { budgetMs: 15000, lockKey: serialLockKey(req.body?.machine ?? req.body?.machineType) });
     res.status(201).json(result.row);
   } catch (err) { sendError(res, err); }
 });
@@ -163,7 +177,7 @@ router.post("/requests", verifyToken, requireCapability("request"), async (req, 
     const reason = typeof body.reason === "string" ? body.reason.trim() : "";
     if (type === "machine_correction") { // FSR-STO-077
       const request = await requestCorrection({ itemId: body.itemId, targetMachine: body.targetMachine, newStockCode: body.newStockCode, reason, evidence: body.evidenceDescription, userId: req.userId });
-      return res.status(201).json(request);
+      return res.status(201).json(withOutcome(request, OUTCOMES.PENDING_REVIEW));
     }
     if (reason.length < 3 || reason.length > 500) return res.status(400).json({ message: "Reason must contain 3 to 500 characters." });
     let payload;
@@ -193,7 +207,7 @@ router.post("/requests", verifyToken, requireCapability("request"), async (req, 
     } else {
       return res.status(400).json({ message: "Request type must be transfer, adjustment or machine_correction." });
     }
-    res.status(201).json(await StockOperationRequest.create({ ...payload, requestedBy: req.userId, status: "Pending" }));
+    res.status(201).json(withOutcome(await StockOperationRequest.create({ ...payload, requestedBy: req.userId, status: "Pending" }), OUTCOMES.PENDING_REVIEW)); // stored, not applied (NFSR-STO-006)
   } catch (err) { sendError(res, err); }
 });
 
@@ -279,10 +293,10 @@ router.patch("/requests/:id/approve", verifyToken, requireAdmin, async (req, res
       return updatedRequest;
     }, { budgetMs: 15000 });
     reconcileLowStock(touched).catch((e) => console.error("[low stock]", e.message));
-    res.json(result);
+    res.json(withOutcome(result, OUTCOMES.COMMITTED)); // runAtomic has returned = committed (NFSR-STO-006)
   } catch (err) {
     console.error("[store request approve]", err.message);
-    res.status(err.status || 500).json({ message: err.message, ...(err.code && typeof err.code === "string" ? { code: err.code } : {}), ...(err.blockers ? { blockers: err.blockers } : {}) });
+    res.status(err.status || 500).json(failedBody(err.message, { ...(err.code && typeof err.code === "string" ? { code: err.code } : {}), ...(err.blockers ? { blockers: err.blockers } : {}) }));
   }
 });
 
@@ -295,8 +309,8 @@ router.patch("/requests/:id/reject", verifyToken, requireAdmin, async (req, res)
     if (String(request.requestedBy) === String(req.userId)) return res.status(403).json({ message: "You cannot approve or reject your own stock request." });
     const updated = await StockOperationRequest.findOneAndUpdate({ _id: request._id, status: "Pending" }, { $set: { status: "Rejected", reviewedBy: req.userId, reviewedAt: new Date(), rejectionReason: reason } }, { new: true });
     if (!updated) return res.status(409).json({ message: "This stock request has already been reviewed." });
-    res.json(updated);
-  } catch (err) { res.status(500).json({ message: err.message }); }
+    res.json(withOutcome(updated, OUTCOMES.REJECTED));
+  } catch (err) { res.status(500).json(failedBody(err.message)); }
 });
 
 // ── POST /store/receipts ─────────────────────────────────────────────────────

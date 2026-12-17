@@ -1,21 +1,27 @@
 // Run against a disposable replica set only; harness resets its own _test database.
 import assert from "node:assert/strict";
 import { startHarness } from "./helpers/harness.mjs";
+import { seedStock, seedAssignment } from "./helpers/seedStock.mjs";
+import { startFakeClamd } from "./helpers/fakeClamd.mjs";
+const clam = await startFakeClamd();
 if (!process.env.MONGO_TEST_URI) throw new Error("Set MONGO_TEST_URI to a disposable MongoDB replica set URI.");
-const h = await startHarness({ dbName: "zutrad_supply_machine_test", port: 5122, users: { sa1: "superadmin", sa2: "superadmin", admin: "administrator", staff: "engineer", owner: "engineer" } });
+const h = await startHarness({ dbName: "zutrad_supply_machine_test", port: 5122, env: clam.env, users: { sa1: "superadmin", sa2: "superadmin", admin: "administrator", staff: "engineer", owner: "engineer" } });
 const { U, T, BASE, call, dayKey, test, mongoose } = h;
 const load = async n => (await import(`../models/${n}.js`)).default;
-const [Client, StoreItem, Assignment, Supply, Obligation, Movement] = await Promise.all(["Client", "StoreItem", "MachineAssignment", "Supply", "Obligation", "StockMovement"].map(load));
+const [Client, StockAllocation, PartAssignment, Supply, Obligation, Movement] = await Promise.all(["Client", "StockAllocation", "PartAssignment", "Supply", "Obligation", "StockMovement"].map(load));
 const hello = await mongoose.connection.db.admin().command({ hello: 1 });
 assert.ok(hello.setName || hello.msg === "isdbgrid", "Tests need a transaction-capable deployment");
 await h.User.updateMany({ _id: { $in: [U.admin._id, U.staff._id] } }, { $set: { permissions: ["supply", "store"] } });
 const A = await Client.create({ companyName: "Owner", machines: [{ serialNumber: "M-1", machine: "Savema" }, { serialNumber: "M-2", machine: "Savema" }] });
 const B = await Client.create({ companyName: "Recipient" });
-const mk = (serialNumber, client = null) => StoreItem.create({ serialNumber, machinePart: "Head", machine: "Savema", partNumber: "PN-1", quantity: 10, client });
-const general = await mk("P-1"), own = await mk("P-2", B._id), other = await mk("P-3", A._id);
-const assigned = await Assignment.create({ client: A._id, machineId: A.machines[0]._id, storeItem: general._id, ownerUser: U.owner._id, quantity: 4 });
-const machine = (quantity = 3, extra = {}) => ({ sourceKind: "machine", machineAssignmentId: String(assigned._id), storeItemId: String(general._id), quantity, transferNote: "Urgent replacement", impactAssessment: "Source machine offline until restored", ...extra });
-const line = (s, sourceKind, quantity = 1, extra = {}) => ({ storeItemId: String(s._id), sourceKind, quantity, ...extra });
+// Ported to the rebuilt Store (KNOWN_ISSUES #13): stock = StockAllocation; the machine part is the SAME catalog item as
+// General Stock (so repayment can come from the warehouse), with the owner's allocation assigned to machine M-1.
+const general = await seedStock({ serialNumber: "SVM-0001", partNumber: "PN-1", description: "Head", quantity: 10 });
+const own = await seedStock({ serialNumber: "SVM-0002", partNumber: "PN-1", description: "Head", client: B, quantity: 10 });
+const other = await seedStock({ serialNumber: "SVM-0003", partNumber: "PN-1", description: "Head", client: A, quantity: 10 });
+const { assignment: assigned } = await seedAssignment({ item: general.item, client: A, machine: A.machines[0], quantity: 4, ownerUser: U.owner._id });
+const machine = (quantity = 3, extra = {}) => ({ sourceKind: "machine", machineAssignmentId: String(assigned._id), storeItemId: String(general.item._id), quantity, transferNote: "Urgent replacement", impactAssessment: "Source machine offline until restored", ...extra });
+const line = (s, sourceKind, quantity = 1, extra = {}) => ({ storeItemId: String(s.item._id), storeAllocationId: String(s.allocation._id), sourceKind, quantity, ...extra });
 const post = async (who, path, fields, evidence = false) => {
   const fd = new FormData();
   for (const [k,v] of Object.entries(fields)) fd.append(k, typeof v === "string" ? v : JSON.stringify(v));
@@ -25,8 +31,8 @@ const post = async (who, path, fields, evidence = false) => {
 };
 const submit = (who, lines, extra = {}) => post(who, "/supply", { clientId: String(B._id), supplyDate: dayKey(0), lines, ...extra });
 const approve = (who, id) => call(who, "POST", `/supply/approvals/${id}/approve`, {});
-const balance = async () => (await Assignment.findById(assigned._id)).quantity;
-const stock = async item => (await StoreItem.findById(item._id)).quantity;
+const balance = async () => (await PartAssignment.findById(assigned._id)).quantity;
+const stock = async s => (await StockAllocation.findById(s.allocation._id)).quantity;
 const good = (r, status) => { assert.equal(r.status, status, JSON.stringify(r.body)); return r.body; };
 let entry, ob, settlement;
 await test("045/046/048: staff sources exclude other clients and machines; only actual assigned parts appear for admin", async () => {
@@ -69,7 +75,7 @@ await test("045/047/051/052: four-source entry waits, commits once, creates mach
   assert.equal(await balance(),1);
 });
 await test("053: repayment restores assigned balance, not warehouse stock; partial debt remains", async () => {
-  const req=good(await post("admin","/supply/owed/repay",{obligationId:String(ob._id),quantity:2,sourceKind:"general_stock",sourceItemId:String(general._id)}),201);
+  const req=good(await post("admin","/supply/owed/repay",{obligationId:String(ob._id),quantity:2,sourceKind:"general_stock",sourceAllocationId:String(general.allocation._id)}),201);
   const result=good(await approve("sa2",req.approval._id),200); settlement=result.approval.result.ledgerRow;
   assert.equal(await balance(),3); assert.equal(await stock(general),7);
   const current=await Obligation.findById(ob._id); assert.equal(current.outstanding,1);
@@ -89,4 +95,4 @@ await test("057/059: reverse effective settlement first, then independently appr
   const final=await Supply.findById(entry._id); assert.equal(final.status,"posted"); assert.equal(final.lines.filter(l=>l.status==="posted").length,3);
   assert.equal((await Obligation.findById(ob._id)).status,"reversed");
 });
-await h.finish();
+await h.finish();clam.close();

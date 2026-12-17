@@ -157,7 +157,9 @@ export const validateImportRows = (parsedRows, ctx) => {
           errors.push(err("Assigned Machine", "ASSIGNMENT_UNCHECKED", "The machine cannot be checked until the part's machine type is valid."));
         } else {
           const problem = checkAssignmentTarget({
-            part: { itemType: "Part", machineCategory: value.machineCategory },
+            // A row with a valid Main/Spare is created "confirmed" by the model (StoreItem pre-validate), so it is not
+            // quarantined. Without this the rule (status must be "confirmed") rejected EVERY import assignment (FSR-STO-076).
+            part: { itemType: "Part", machineCategory: value.machineCategory, classificationStatus: value.classification ? "confirmed" : undefined },
             ownerId: owner ? String(owner._id) : null,
             machine: found.machine, client: found.client,
             quantity: 1, available: value.quantity ?? 0, // an import assigns the default quantity of one (FSR-STO-064)

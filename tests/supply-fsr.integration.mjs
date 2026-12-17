@@ -2,14 +2,18 @@
 //   MONGO_TEST_URI="mongodb://127.0.0.1:27017/x_test?replicaSet=rs0" node tests/supply-fsr.integration.mjs
 import assert from "node:assert/strict";
 import { startHarness } from "./helpers/harness.mjs";
+import { seedStock, addAllocation } from "./helpers/seedStock.mjs";
+import { startFakeClamd } from "./helpers/fakeClamd.mjs";
+const clam = await startFakeClamd();
 
 const h = await startHarness({
-  dbName: "zutrad_supply_fsr_test", port: 5120,
+  dbName: "zutrad_supply_fsr_test", port: 5120, env: clam.env,
   users: { sa1: "superadmin", sa2: "superadmin", sa3: "superadmin", admin: "administrator", sup: "engineer", plain: "engineer" },
 });
 const { U, T, BASE, call, dayKey, test, arm, mongoose } = h;
 const Client = (await import("../models/Client.js")).default;
 const StoreItem = (await import("../models/StoreItem.js")).default;
+const StockAllocation = (await import("../models/StockAllocation.js")).default;
 const Supply = (await import("../models/Supply.js")).default;
 const SupplyApproval = (await import("../models/SupplyApproval.js")).default;
 const Obligation = (await import("../models/Obligation.js")).default;
@@ -24,10 +28,13 @@ const A = await Client.create({ companyName: "Alpha Foods" });
 const B = await Client.create({ companyName: "Beta Drinks" });
 const C = await Client.create({ companyName: "Gamma Oils" });
 const D = await Client.create({ companyName: "Dormant Ltd", isActive: false });
-let n = 0;
-const item = (pn, qty, client = null, desc = "Printhead") =>
-  StoreItem.create({ serialNumber: `S${++n}-${Math.random().toString(36).slice(2, 6)}`, partNumber: pn, machinePart: desc, machine: "Macsa ID", quantity: qty, client });
-const qtyOf = async (i) => (await StoreItem.findById(i._id).lean()).quantity;
+// Ported to the rebuilt Store (KNOWN_ISSUES #13): item() seeds StoreItem + StockAllocation (+ opening movement) and returns a plain
+// handle { _id, serialNumber, partNumber, allocation }. Quantities live on the allocation.
+const item = async (pn, qty, client = null, desc = "Printhead") => {
+  const { item: it, allocation, serial } = await seedStock({ machine: "Macsa ID", partNumber: pn, description: desc, quantity: qty, client });
+  return { _id: it._id, serialNumber: serial, partNumber: pn, machinePart: desc, allocation };
+};
+const qtyOf = async (i) => (await StockAllocation.findById(i.allocation._id).lean()).quantity;
 const PDF = "%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF";
 
 // multipart helper (the supply routes accept files)
@@ -38,7 +45,7 @@ const form = async (who, method, path, fields = {}, files = 0) => {
   const r = await fetch(BASE + path, { method, headers: { Authorization: `Bearer ${T[who]}` }, body: f });
   return { status: r.status, body: await r.json().catch(() => ({})) };
 };
-const line = (it, quantity, extra = {}) => ({ storeItemId: String(it._id), quantity, ...extra });
+const line = (it, quantity, extra = {}) => ({ storeItemId: String(it._id), storeAllocationId: String(it.allocation._id), quantity, ...extra });
 const requestSupply = (who, client, lines, extra = {}, files = 0) =>
   form(who, "POST", "/supply", { clientId: String(client._id), supplyDate: dayKey(0), lines, ...extra }, files);
 const approve = (who, id, note) => call(who, "POST", `/supply/approvals/${id}/approve`, { note });
@@ -51,7 +58,7 @@ const postSupply = async (who, client, lines, approver = "sa2") => {
   return r.body;
 };
 const snapshot = async () => ({
-  stock: JSON.stringify(await StoreItem.find().sort({ _id: 1 }).select("quantity").lean()),
+  stock: JSON.stringify(await StockAllocation.find().sort({ _id: 1 }).select("quantity assignedQuantity").lean()),
   mv: await StockMovement.countDocuments(), ob: await Obligation.countDocuments(), led: await SupplyLedger.countDocuments(),
 });
 const unchanged = async (fn) => { const a = await snapshot(); const r = await fn(); assert.deepEqual(await snapshot(), a, "no stock, movement, obligation or ledger change"); return r; };
@@ -142,9 +149,10 @@ console.log("FSR-SUP-004 Available stock");
 await test("FSR-SUP-004: available stock is listed and a line above the balance is rejected (also across lines for one row)", async () => {
   const it = await item("PN-4", 5);
   const src = await call("sup", "GET", `/supply/sources?clientId=${A._id}`);
-  assert.equal(src.body.find((s) => s.id === String(it._id)).available, 5);
+  assert.equal(src.body.find((s) => s.storeAllocationId === String(it.allocation._id)).available, 5, JSON.stringify(src.body.slice(0, 2)));
   assert.equal(code(await unchanged(() => requestSupply("sup", A, [line(it, 6)]))), "INSUFFICIENT_STOCK");
-  assert.equal(code(await unchanged(() => requestSupply("sup", A, [line(it, 3), line(it, 3)]))), "INSUFFICIENT_STOCK");
+  assert.equal(code(await unchanged(() => requestSupply("sup", A, [line(it, 3), line(it, 3)]))), "DUPLICATE_LINE", "repeated item+source is refused outright (DECISIONS CP015-D1)");
+  assert.equal(code(await unchanged(() => requestSupply("sup", A, [line(it, 6)]))), "INSUFFICIENT_STOCK");
   assert.equal(code(await unchanged(() => requestSupply("sup", A, [line(it, 0)]))), "INVALID_QUANTITY");
   assert.equal(code(await unchanged(() => requestSupply("sup", A, [line(it, 1.5)]))), "INVALID_QUANTITY");
 });
@@ -196,11 +204,11 @@ await test("FSR-SUP-005: pending and rejected entries leave stock unchanged; sel
 await test("FSR-SUP-005: approval revalidates the source and quantity; a failed approval stays pending and can be retried", async () => {
   const it = await item("PN-5D", 10);
   const r = await requestSupply("sup", A, [line(it, 5)]);
-  await StoreItem.updateOne({ _id: it._id }, { quantity: 2 });
+  await StockAllocation.updateOne({ _id: it.allocation._id }, { quantity: 2 });
   const a = await unchanged(() => approve("sa2", r.body.approval._id));
   assert.equal(a.status, 409); assert.equal(code(a), "INSUFFICIENT_STOCK");
   assert.equal((await SupplyApproval.findById(r.body.approval._id).lean()).status, "pending");
-  await StoreItem.updateOne({ _id: it._id }, { quantity: 9 });
+  await StockAllocation.updateOne({ _id: it.allocation._id }, { quantity: 9 });
   assert.equal((await approve("sa2", r.body.approval._id)).status, 200);
   assert.equal(await qtyOf(it), 4);
 });
@@ -272,6 +280,8 @@ await test("FSR-SUP-007: each cross-client line creates its own debt in the same
 });
 
 // ── shared fixture for repayments ────────────────────────────────────────────
+// Rebuilt rule (DECISIONS CP015-D4): repayment sources are allocations of the SAME catalog item, so extra owners of the item are allocations of `base`.
+const allocOf = async (base, qty, client = null) => ({ ...base, allocation: await addAllocation({ _id: base._id }, { client, quantity: qty }) });
 const borrow = async (qty = 3, stock = 10) => {
   const src = await item("PN-R", stock, A);
   const s = await postSupply("admin", B, [line(src, qty, { takenFromClientId: String(A._id), transferNote: "Beta needed it" })]);
@@ -301,15 +311,15 @@ await test("FSR-SUP-011: external receipt needs a reference and a document; pend
 });
 await test("FSR-SUP-011: internal repayment from General Stock and from borrower-owned stock debits the source and credits the owed owner", async () => {
   const { src, ob } = await borrow(4, 10);
-  const general = await item("PN-R", 6, null);
-  const bOwn = await item("PN-R", 5, B);
+  const general = await allocOf(src, 6, null);
+  const bOwn = await allocOf(src, 5, B);
   const start = await qtyOf(src);
-  const r1 = await repay("sa1", ob, { quantity: 2, sourceKind: "general_stock", sourceItemId: String(general._id) });
+  const r1 = await repay("sa1", ob, { quantity: 2, sourceKind: "general_stock", sourceAllocationId: String(general.allocation._id) });
   assert.equal(r1.status, 201, JSON.stringify(r1.body));
   assert.equal(code(await unchanged(() => approve("sa1", r1.body.approval._id))), "SELF_APPROVAL");
   assert.equal((await approve("sa2", r1.body.approval._id)).status, 200);
   assert.equal(await qtyOf(general), 4); assert.equal(await qtyOf(src), start + 2);
-  const r2 = await repay("admin", ob, { quantity: 2, sourceKind: "borrower_stock", sourceItemId: String(bOwn._id) });
+  const r2 = await repay("admin", ob, { quantity: 2, sourceKind: "borrower_stock", sourceAllocationId: String(bOwn.allocation._id) });
   assert.equal((await approve("sa2", r2.body.approval._id)).status, 200);
   assert.equal(await qtyOf(bOwn), 3); assert.equal(await qtyOf(src), start + 4);
   assert.equal((await Obligation.findById(ob._id).lean()).status, "settled");
@@ -317,22 +327,22 @@ await test("FSR-SUP-011: internal repayment from General Stock and from borrower
   assert.deepEqual(await checkSupplyIntegrity(), []);
 });
 await test("FSR-SUP-011: stock held for another client, wrong source kind, a different part and non-admins are refused", async () => {
-  const { ob } = await borrow(3, 10);
-  const cStock = await item("PN-R", 5, C);
-  const general = await item("PN-R", 5, null);
+  const { src, ob } = await borrow(3, 10);
+  const cStock = await allocOf(src, 5, C);
+  const general = await allocOf(src, 5, null);
   const otherPart = await item("PN-OTHER", 5, null);
-  assert.equal(code(await unchanged(() => repay("admin", ob, { quantity: 1, sourceKind: "general_stock", sourceItemId: String(cStock._id) }))), "SOURCE_REQUIRES_BORROW");
-  assert.equal(code(await unchanged(() => repay("admin", ob, { quantity: 1, sourceKind: "borrower_stock", sourceItemId: String(general._id) }))), "SOURCE_KIND_MISMATCH");
-  assert.equal(code(await unchanged(() => repay("admin", ob, { quantity: 1, sourceKind: "general_stock", sourceItemId: String(otherPart._id) }))), "PART_MISMATCH");
-  assert.equal((await repay("sup", ob, { quantity: 1, sourceKind: "general_stock", sourceItemId: String(general._id) })).status, 403);
+  assert.equal(code(await unchanged(() => repay("admin", ob, { quantity: 1, sourceKind: "general_stock", sourceAllocationId: String(cStock.allocation._id) }))), "SOURCE_REQUIRES_BORROW");
+  assert.equal(code(await unchanged(() => repay("admin", ob, { quantity: 1, sourceKind: "borrower_stock", sourceAllocationId: String(general.allocation._id) }))), "SOURCE_KIND_MISMATCH");
+  assert.equal(code(await unchanged(() => repay("admin", ob, { quantity: 1, sourceKind: "general_stock", sourceAllocationId: String(otherPart.allocation._id) }))), "PART_MISMATCH");
+  assert.equal((await repay("sup", ob, { quantity: 1, sourceKind: "general_stock", sourceAllocationId: String(general.allocation._id) })).status, 403);
   assert.equal(code(await unchanged(() => repay("admin", ob, { quantity: 1, sourceKind: "nowhere" }))), "SOURCE_REQUIRED");
 });
 await test("FSR-SUP-012: above outstanding, non-positive, duplicate receipts and insufficient source stock are rejected", async () => {
   const { src, ob } = await borrow(3, 10);
-  const small = await item("PN-R", 1, null);
+  const small = await allocOf(src, 1, null);
   assert.equal(code(await unchanged(() => repay("admin", ob, { quantity: 4, sourceKind: "external_receipt", receiptRef: "X1" }, 1))), "EXCEEDS_OUTSTANDING");
   for (const bad of [0, -1, 1.5, "abc"]) assert.equal(code(await unchanged(() => repay("admin", ob, { quantity: bad, sourceKind: "external_receipt", receiptRef: "X1" }, 1))), "INVALID_QUANTITY");
-  assert.equal(code(await unchanged(() => repay("admin", ob, { quantity: 2, sourceKind: "general_stock", sourceItemId: String(small._id) }))), "INSUFFICIENT_SOURCE_STOCK");
+  assert.equal(code(await unchanged(() => repay("admin", ob, { quantity: 2, sourceKind: "general_stock", sourceAllocationId: String(small.allocation._id) }))), "INSUFFICIENT_SOURCE_STOCK");
   const first = await repay("admin", ob, { quantity: 1, sourceKind: "external_receipt", receiptRef: " grn  77 " }, 1);
   assert.equal(first.status, 201);
   const dup = await repay("admin", ob, { quantity: 1, sourceKind: "external_receipt", receiptRef: "GRN 77" }, 1);
@@ -392,9 +402,9 @@ await test("FSR-SUP-016: a single line can be reversed without restoring stock w
   const r = await reverse("sa1", s.supply._id, { ...good, restoreStock: "false", reasonType: "erroneous_posting", lineIds: [String(lineId)] });
   assert.equal(r.status, 201, JSON.stringify(r.body));
   assert.equal((await approve("sa2", r.body.approval._id)).status, 200);
-  assert.equal(await qtyOf(y), 7, "not restored"); assert.equal(await qtyOf(x), 8);
+  assert.equal(await qtyOf(y), 7, `not restored (y=${await qtyOf(y)}, x=${await qtyOf(x)})`); assert.equal(await qtyOf(x), 8);
   const row = (await call("sa1", "GET", "/supply?status=all")).body.find((q) => q._id === s.supply._id);
-  assert.equal(row.status, "posted"); assert.equal(row.displayStatus, "Partly reversed"); assert.equal(row.quantity, 2);
+  assert.equal(row.status, "posted"); assert.equal(row.displayStatus, "Partially Reversed"); assert.equal(row.quantity, 2);
   assert.equal(row.lines[1].stockRestored, false);
 });
 
@@ -412,9 +422,9 @@ await test("FSR-SUP-017: a borrow cannot be reversed while settlements are in fo
   const settled = (await call("sa1", "GET", `/supply/settlements?obligationId=${ob._id}`)).body[0];
   assert.equal((await reverseSettlement("admin", settled._id)).status, 403);
   assert.equal(code(await unchanged(() => reverseSettlement("sa1", settled._id, {}, 0))), "EVIDENCE_REQUIRED");
-  await StoreItem.updateOne({ _id: src._id }, { quantity: 1 });
+  await StockAllocation.updateOne({ _id: src.allocation._id }, { quantity: 1 });
   assert.equal(code(await unchanged(() => reverseSettlement("sa1", settled._id))), "INSUFFICIENT_STOCK");
-  await StoreItem.updateOne({ _id: src._id }, { quantity: 9 });
+  await StockAllocation.updateOne({ _id: src.allocation._id }, { quantity: 9 });
 
   const rs = await reverseSettlement("sa1", settled._id);
   assert.equal(rs.status, 201, JSON.stringify(rs.body));
@@ -427,10 +437,10 @@ await test("FSR-SUP-017: a borrow cannot be reversed while settlements are in fo
   assert.equal(code(await reverseSettlement("sa1", settled._id)), "ALREADY_REVERSED");
   assert.deepEqual(await checkSupplyIntegrity(), []);
 
-  // the same receipt reference may be recorded again after its settlement was reversed
+  // DECISIONS CP015-D6: a receipt line is a permanent identity shared by Store and Supply (unique movement index, phase 8). The old
+  // suite let the reference be reused after the settlement was reversed; the rebuilt system refuses it (owner to confirm, GAPS G12).
   const again = await repay("admin", ob, { quantity: 1, sourceKind: "external_receipt", receiptRef: "DEP-1" }, 1);
-  assert.equal(again.status, 201);
-  await reject("sa2", again.body.approval._id);
+  assert.equal(again.status, 409, JSON.stringify(again.body)); assert.equal(code(again), "DUPLICATE_RECEIPT");
   // and now the borrow itself can be reversed (needs approval too): debt cancelled, source stock restored
   const rb = await reverse("sa1", s.supply._id, good);
   assert.equal(rb.status, 201, JSON.stringify(rb.body));
@@ -443,7 +453,7 @@ await test("FSR-SUP-017: a borrow cannot be reversed while settlements are in fo
 });
 await test("FSR-SUP-017: no orphan obligations or negative balances after the whole run", async () => {
   assert.deepEqual(await checkSupplyIntegrity(), []);
-  assert.equal(await StoreItem.countDocuments({ quantity: { $lt: 0 } }), 0);
+  assert.equal(await StockAllocation.countDocuments({ quantity: { $lt: 0 } }), 0);
 });
 
 console.log("Cross-cutting");
@@ -482,4 +492,4 @@ await test("older entries (no lines, no status) still list as one posted line an
   assert.equal(row.lines.length, 1); assert.equal(row.lines[0].legacy, true);
   assert.equal(code(await reverse("sa1", insertedId, good)), "LEGACY_ENTRY");
 });
-await h.finish();
+await h.finish();clam.close();

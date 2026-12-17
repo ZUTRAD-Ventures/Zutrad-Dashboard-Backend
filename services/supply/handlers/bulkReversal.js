@@ -6,6 +6,7 @@ import { inSession, so, audit } from '../context.js';
 import { supplyReversalHandler } from './supplyReversal.js';
 import { approvalSources } from "../approvalSources.js";
 import { runStockAtomic as runAtomic, Abort } from '../../../utils/atomic.js';
+import { assertReconciled } from '../reconcile.js';
 
 import {requireStockTransaction as requireTx} from "../allocationContract.js";
 const validate = input => {
@@ -54,13 +55,16 @@ export const bulkReversalHandler = {
 };
 // Each item and its result commit together. A crash or a concurrent worker cannot
 // post an item twice. The scheduler resumes approved batches after a restart.
-export async function processBatch(id, limit=10) {
+// NFSR-SUP-008: a queued batch is drained in one run (up to 100 items) inside a time budget instead of 10 items per
+// 60 s scheduler tick (which needed ~10 minutes for 100 items). Items stay independently claimed, so two workers never post one twice.
+export const BATCH_DRAIN_BUDGET_MS = 45000;
+export async function processBatch(id, limit=10, deadline=Infinity) {
   const batch=await SupplyApproval.findOne({_id:id,kind:REQUEST_KINDS.BULK_REVERSAL,status:'approved'}).lean();
   if (!batch) return;
   const items=batch.result?.items ?? [];
   for (const [index,item] of items.entries()) {
     if (item.status!=='pending') continue;
-    if (limit--<=0) break;
+    if (limit--<=0 || Date.now()>deadline) break;
     const statusPath=`result.items.${index}.status`, resultPath=`result.items.${index}.outcome`;
     const filter={_id:id,status:'approved',[statusPath]:'pending'};
     try {
@@ -73,6 +77,7 @@ export async function processBatch(id, limit=10) {
         if (await inSession(SupplyApproval.exists({uniqueKeys:{$in:plan.uniqueKeys}}),ctx)) throw fail(409,'REVERSAL_ALREADY_REQUESTED','Another reversal request holds a selected line.');
         const result=await supplyReversalHandler.approve(ctx,{...batch,subject:plan.subject,payload:plan.payload});
         await SupplyApproval.updateOne({_id:id},{$set:{[resultPath]:result}},so(ctx));
+        await assertReconciled(ctx,{approvalId:batch._id,supplyId:item.supplyId}); // NFSR-SUP-001 per item
         await audit(ctx,'supply.bulk_reversal.item',item.supplyId,{approval:id,lineIds:item.lineIds,result,reason:batch.reason,ledgerSources:await approvalSources(ctx,{kind:"supply_reversal",subject:item.supplyId,payload:{lineIds:item.lineIds}})});
       },{budgetMs:5000});
     } catch(e) {
@@ -90,5 +95,5 @@ export async function processBatch(id, limit=10) {
 }
 export async function processQueuedBatches() {
   const batches=await SupplyApproval.find({kind:REQUEST_KINDS.BULK_REVERSAL,status:'approved','result.processing':'queued'}).sort({decidedAt:1}).limit(10).select('_id');
-  for (const batch of batches) await processBatch(batch._id);
+  for (const batch of batches) await processBatch(batch._id,100,Date.now()+BATCH_DRAIN_BUDGET_MS);
 }

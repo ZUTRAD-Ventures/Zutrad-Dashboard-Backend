@@ -11,6 +11,8 @@ import StoreItem from '../../models/StoreItem.js';
 import PartAssignment from '../../models/PartAssignment.js';
 import StockAllocation from '../../models/StockAllocation.js';
 import {findClient} from './context.js';
+import {prefetchImportLookups} from './importLookups.js';
+import {createDuplicateProbe} from './duplicateWarnings.js';
 import {supplyHandler} from './handlers/supply.js';
 import {enforceLimits,inspectAttachment} from './attachments.js';
 import {submitRequest,withdrawRequest} from './index.js';
@@ -32,8 +34,10 @@ export async function validateImport(sheet,attachments,temp,actor){
   for(const f of files){const name=lower(f.originalname);if(fileMap.has(name)){badNames.add(name);fileErrors.push(error('',null,f.originalname,'Duplicate attachment name.'));continue;}fileMap.set(name,f);if(!referenced.has(name)){badNames.add(name);fileErrors.push(error('',null,f.originalname,'Unreferenced attachment.'));continue;}try{await inspectAttachment(f);}catch(e){badNames.add(name);fileErrors.push(error('',null,f.originalname,e.message));}}
   const groups=new Map();for(const r of rows){const k=r['entry key']||`(missing key row ${r.row})`;if(!groups.has(k))groups.set(k,[]);groups.get(k).push(r);}
   const entries=[];
+  const dupProbe=createDuplicateProbe(signature);
+  const L=await prefetchImportLookups(rows); // NFSR-SUP-018: batched lookups instead of per-row queries
   for(const [key,rs] of groups){const first=rs[0],errors=[],lines=[];let recipient;
-    try{recipient=await findClient(first.recipient,{});}catch{};
+    try{recipient=L.client(first.recipient);}catch{};
     for(const r of rs){const add=(f,m)=>errors.push(error(key,r.row,f,m));if(!r['entry key'])add('Entry Key','Required.');if(!recipient)add('Recipient','Unknown recipient.');if(lower(r.recipient)!==lower(first.recipient))add('Recipient','Recipient differs within Entry Key.');if(r['supply date']!==first['supply date'])add('Supply Date','Date differs within Entry Key.');
       const source=lower(r.source).replace(/ /g,'_'),type=lower(r['item type']);if(!['part','consumable'].includes(type))add('Item Type','Choose part or consumable.');if(!['general_stock','own_allocation','other_client','machine'].includes(source))add('Source','Choose general_stock, own_allocation, other_client or machine.');
       let line={itemType:type,sourceKind:source,quantity:r.quantity,transferNote:r.justification,impactAssessment:r['impact assessment']};
@@ -41,23 +45,24 @@ export async function validateImport(sheet,attachments,temp,actor){
       if(source==='machine'){
         line.machineAssignmentId=r['taken from'];
         if(!/^[a-f0-9]{24}$/i.test(line.machineAssignmentId??''))add('Taken From','Valid machine assignment ID required.');
-        else {const assignment=await PartAssignment.findById(line.machineAssignmentId).populate('item').lean();const item=assignment?.item;if(!item)add('Taken From','Unknown machine assignment.');else if(!code||![item.serialNumber,item.stockCode].some(v=>v&&lower(v)===lower(code)))add('Serial or Stock Code','Item does not match machine assignment.');else {line.storeItemId=String(item._id);line.storeAllocationId=String(assignment.allocation);}}
+        else {const assignment=L.assignment(line.machineAssignmentId);const item=assignment?.item;if(!item)add('Taken From','Unknown machine assignment.');else if(!code||![item.serialNumber,item.stockCode].some(v=>v&&lower(v)===lower(code)))add('Serial or Stock Code','Item does not match machine assignment.');else {line.storeItemId=String(item._id);line.storeAllocationId=String(assignment.allocation);}}
       }else{
         let owner=null;
         if(source==='own_allocation')owner=recipient;
-        if(source==='other_client'){owner=await findClient(r['taken from'],{});if(!owner)add('Taken From','Unknown source client.');else line.takenFromClientId=String(owner._id);}
+        if(source==='other_client'){owner=L.client(r['taken from']);if(!owner)add('Taken From','Unknown source client.');else line.takenFromClientId=String(owner._id);}
         if(!code)add('Serial or Stock Code','Required.');
-        else {const found=await StoreItem.find({$or:[{serialNumber:exactCI(code)},{stockCode:exactCI(code)}]}).limit(2).lean();if(found.length!==1)add('Serial or Stock Code','Unknown or ambiguous item.');else {line.storeItemId=String(found[0]._id);if(source==='general_stock'||owner){const a=await StockAllocation.find({item:found[0]._id,ownerType:owner?'client':'general',ownerId:owner?._id??null}).limit(2).lean();if(a.length!==1)add('Taken From','No unique allocation for this item and owner.');else line.storeAllocationId=String(a[0]._id);}}}
+        else {const found=L.items(code);if(found.length!==1)add('Serial or Stock Code','Unknown or ambiguous item.');else {line.storeItemId=String(found[0]._id);if(source==='general_stock'||owner){const a=L.allocations(found[0]._id,owner?'client':'general',owner?._id??null);if(a.length!==1)add('Taken From','No unique allocation for this item and owner.');else line.storeAllocationId=String(a[0]._id);}}}
       }
       for(const name of fileNames(r)){if(!fileMap.has(lower(name)))add('Attachment File Names',`Missing file: ${name}`);else if(badNames.has(lower(name)))add('Attachment File Names',`Invalid file: ${name}`);}
       lines.push(line);
     }
     const selected=[...new Set(rs.flatMap(r=>fileNames(r).map(lower)))].map(n=>fileMap.get(n)).filter(Boolean);
     try{enforceLimits(selected);}catch(e){errors.push(error(key,first.row,'Attachment File Names',e.message));}
-    const input={clientId:recipient?String(recipient._id):first.recipient,supplyDate:first['supply date'],backdateReason:first['backdate reason'],lines,imported:true};let warning=false;
-    if(!errors.length){try{const plan=await supplyHandler.submit({actor,preview:true},input,selected);const candidates=await Supply.find({client:recipient._id,supplyDateKey:plan.date.key,status:'posted'}).select('lines').lean();warning=candidates.some(e=>signature(e.lines)===signature(plan.lines));}catch(e){const lineErrors=e.body?.lineErrors;if(lineErrors?.length)for(const le of lineErrors)errors.push(error(key,rs[le.line]?.row??first.row,'Line',le.message));else errors.push(error(key,first.row,'Entry',e.message));}}
-    entries.push({key,rows:rs.map(r=>r.row),input,files:selected,errors,warning});
+    const input={clientId:recipient?String(recipient._id):first.recipient,supplyDate:first['supply date'],backdateReason:first['backdate reason'],lines,imported:true};const entryRef={key,rows:rs.map(r=>r.row),input,files:selected,errors,warning:false};
+    if(!errors.length){try{const plan=await supplyHandler.submit({actor,preview:true},input,selected);dupProbe.add(entryRef,recipient._id,plan.date.key,plan.lines);}catch(e){const lineErrors=e.body?.lineErrors;if(lineErrors?.length)for(const le of lineErrors)errors.push(error(key,rs[le.line]?.row??first.row,'Line',le.message));else errors.push(error(key,first.row,'Entry',e.message));}}
+    entries.push(entryRef);
   }
+  await dupProbe.resolve(); // NFSR-SUP-018: one batched duplicate check instead of one query per entry
   return {entries,fileErrors};
 }
 export const publicPreview=p=>({fileErrors:p.fileErrors,entries:p.entries.map(e=>({key:e.key,rows:e.rows,errors:e.errors,warning:e.warning,attachments:e.files.map(f=>f.originalname)})),errors:[...p.fileErrors,...p.entries.flatMap(e=>e.errors)]});

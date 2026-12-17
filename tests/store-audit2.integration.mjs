@@ -15,12 +15,18 @@ const base = { machine: "Macsa ID", quantity: 5, classification: "Main" };
 const part = (who, o = {}) => call(who, "POST", "/store", { itemType: "Part", stockCode: code(), description: "Audit part", ...base, ...o });
 const cons = (who, o = {}) => call(who, "POST", "/store", { itemType: "Consumable", stockCode: code("C2"), description: "Audit consumable", machine: "Macsa ID", quantity: 20, ...o });
 const ok = (r, s = 201) => { assert.equal(r.status, s, JSON.stringify(r.body)); return r.body; };
+// Supply requests (borrow, repayment, plain supply) only change stock after a DIFFERENT Super Admin approves them.
+const approve = async (r, who = "sa2") => { const a = r.approval ?? r; const res = await call(who, "POST", `/supply/approvals/${a._id ?? a.id}/approve`, { note: "test approval" }); assert.equal(res.status, 200, `approve ${a._id ?? a.id} -> ${JSON.stringify(res.body)} from ${JSON.stringify(Object.keys(a))}`); return res.body; };
 const alloc = (id) => M.StockAllocation.findById(id).lean();
 const today = () => new Date().toISOString().slice(0, 10);
 const acme = await M.Client.create({ companyName: "A2 Acme", machines: [{ serialNumber: "A2-M1", machine: "Macsa ID", usageStatus: "main" }] });
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 console.log("Record scope applies to every read path: 017, 027");
+// Legacy-style ledger rows (no obligation / approval / allocation references). The model rejects such rows for NEW events, but says
+// "Historical rows are read as-is", and Store views must keep reading them, so the tests seed them below the model validator.
+const legacyLedger = (docs) => M.SupplyLedger.collection.insertMany([].concat(docs).map((d) => ({ relatedSupply: null, relatedLine: null, note: "", movements: [], sourceKind: "", ...d, createdAt: new Date() })));
+
 await test("[FSR-STO-027][FSR-STO-017] out-of-scope records are not returned by list, rows, details, history, assignments, export or owed", async () => {
   const mac = ok(await part("admin", { ownerId: "A2 Acme", quantity: 4 })); const sav = ok(await part("admin", { machine: "Savema", ownerId: "A2 Acme", quantity: 4 }));
   // engineers are scoped to Savema by the test rule; the admin is unrestricted
@@ -34,7 +40,7 @@ await test("[FSR-STO-027][FSR-STO-017] out-of-scope records are not returned by 
   const lines = exp.text.replace(/^\ufeff/, "").trim().split(/\r?\n/).slice(1); assert.ok(lines.length > 0 && lines.every((l) => l.includes("Savema")) && !lines.some((l) => l.includes(mac.serialNumber)));
   const log = await M.AuditLog.findOne({ action: "store_exported", actor: U.e2._id }).sort({ createdAt: -1 }).lean(); assert.deepEqual(log.details.scope.machineCategoryIds.length, 1); assert.equal(log.details.rowCount, lines.length); // the audit records the scope
   assert.ok((await call("admin", "GET", `/store/list?q=${mac.serialNumber}`)).body.rows.length === 1);                                  // unrestricted roles still see everything
-  await M.SupplyLedger.create([{ client: acme._id, serialNumber: mac.serialNumber, goodsSupplied: "x", qtyChange: -1, type: "borrowed_out", createdBy: U.sa1._id }, { client: acme._id, serialNumber: sav.serialNumber, goodsSupplied: "x", qtyChange: -1, type: "borrowed_out", createdBy: U.sa1._id }]);
+  await legacyLedger([{ client: acme._id, serialNumber: mac.serialNumber, goodsSupplied: "x", qtyChange: -1, type: "borrowed_out", createdBy: U.sa1._id }, { client: acme._id, serialNumber: sav.serialNumber, goodsSupplied: "x", qtyChange: -1, type: "borrowed_out", createdBy: U.sa1._id }]);
   const owed = (await call("e1", "GET", "/store/owed")).body.rows; assert.ok(owed.every((r) => r.machine === "Savema") && owed.some((r) => r.serialNumber === sav.serialNumber));
   assert.ok((await call("admin", "GET", "/store/owed")).body.rows.some((r) => r.serialNumber === mac.serialNumber));
 });
@@ -47,7 +53,7 @@ await test("[FSR-STO-015][FSR-STO-072] defaults: parts flagged at 0 and at 2 (no
   assert.equal((await rows(ok(await part("admin", { quantity: 0 })).serialNumber)).lowStockLabel, "Out of stock");
 });
 await test("[FSR-STO-016] a Supply debit that crosses into low stock alerts Admins and Super Admins once; the Part and Consumable thresholds are separate; opted-out users are skipped; recovery re-arms", async () => {
-  const sup = (serial, qty) => call("sa1", "POST", "/supply", { goodsSupplied: "Audit", serialNumber: serial, quantity: qty, supplyDate: today(), clientId: String(acme._id) });
+  const sup = async (serial, qty) => { const item = await M.StoreItem.findOne({ serialNumber: serial }); const al = await M.StockAllocation.findOne({ item: item._id }); const sent = await call("sa1", "POST", "/supply", { goodsSupplied: item.machinePart, serialNumber: serial, quantity: qty, supplyDate: today(), clientId: String(acme._id), storeAllocationId: String(al._id) }); if (sent.status === 201) await approve(sent.body); return sent; };
   const alerts = (serial) => Notification.find({ event: "store_low_stock", message: new RegExp(serial) }).lean();
   const p = ok(await part("admin", { quantity: 5 }));
   ok(await sup(p.serialNumber, 2)); await wait(300); assert.equal((await alerts(p.serialNumber)).length, 0);                  // 3 left: not low
@@ -169,7 +175,7 @@ await test("[FSR-STO-051] after migration the next serial follows the highest ex
   await mk({ serialNumber: "ED-0500", stockCode: "MIG-1" }); await mk({ serialNumber: "ED-0007", stockCode: "MIG-2" }); await mk({ serialNumber: "ED-12", stockCode: "MIG-3" });
   await M.Counter.updateOne({ _id: "serial:ED" }, { $set: { seq: 3 } }, { upsert: true });
   const pre = ok(await call("sa1", "GET", "/store/migration/preview"), 200); assert.equal(pre.serialSeeds.ED.nextSerial, "ED-0501"); assert.ok(pre.serialDiscrepancies.some((d) => d.serial === "ED-12" && d.code === "MALFORMED_SERIAL"));
-  ok(await call("sa1", "POST", "/store/migration/apply"), 200);
+  ok(await call("sa1", "POST", "/store/migration/apply", { confirmed: true }), 200);
   assert.equal((await call("sa1", "GET", "/store/next-serial?machine=EIDOS")).body.serial, "ED-0501");
   assert.equal((await part("admin", { machine: "EIDOS" })).body.code, "SERIAL_ISSUANCE_BLOCKED");
   for (const ex of await M.MigrationException.find({ status: "open" }).lean()) ok(await call("sa1", "POST", `/store/exceptions/${ex._id}/resolve`, ex.kind === "classification" ? { classification: "Main", evidence: "audit fixture" } : { resolution: "accepted_legacy_serial", evidence: "legacy value kept" }), 200);

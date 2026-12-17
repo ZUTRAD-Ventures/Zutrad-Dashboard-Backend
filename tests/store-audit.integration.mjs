@@ -9,7 +9,7 @@ import { startHarness } from "./helpers/harness.mjs";
 const h = await startHarness({ dbName: "zutrad_store_audit_test", port: 5141 });
 const { call, test, finish, User, U, T, mongoose, Notification } = h;
 const M = {};
-for (const n of ["StoreItem", "StockAllocation", "StockMovement", "StockItemHistory", "StockOperationRequest", "PartAssignment", "SerialReservation", "Counter", "Client", "Supply", "SupplyLedger", "AuditLog", "MigrationException"]) M[n] = (await import(`../models/${n}.js`)).default;
+for (const n of ["StoreItem", "StockAllocation", "StockMovement", "StockItemHistory", "StockOperationRequest", "PartAssignment", "SerialReservation", "Counter", "Client", "Supply", "SupplyLedger", "Obligation", "AuditLog", "MigrationException"]) M[n] = (await import(`../models/${n}.js`)).default;
 await User.updateMany({ _id: { $in: [U.admin._id, U.e1._id, U.e2._id] } }, { $set: { permissions: ["store", "supply"] } });
 await User.updateOne({ _id: U.e1._id }, { $addToSet: { permissions: "store:import" } });
 
@@ -19,6 +19,8 @@ const base = { machine: "Macsa ID", quantity: 5, classification: "Main" };
 const part = (who, o = {}) => call(who, "POST", "/store", { itemType: "Part", stockCode: code(), description: "Test part", ...base, ...o });
 const cons = (who, o = {}) => call(who, "POST", "/store", { itemType: "Consumable", stockCode: code("CON"), description: "Test consumable", machine: "Macsa ID", quantity: 20, ...o });
 const ok = (r, s = 201) => { assert.equal(r.status, s, JSON.stringify(r.body)); return r.body; };
+// Supply requests (borrow, repayment, plain supply) only change stock after a DIFFERENT Super Admin approves them.
+const approve = async (r, who = "sa2") => { const a = r.approval ?? r; const res = await call(who, "POST", `/supply/approvals/${a._id ?? a.id}/approve`, { note: "test approval" }); assert.equal(res.status, 200, JSON.stringify(res.body)); return res.body; };
 const alloc = (id) => M.StockAllocation.findById(id).lean();
 const acme = await M.Client.create({ companyName: "Audit Acme", machines: [{ serialNumber: "AM-1", machine: "Macsa ID", usageStatus: "main" }] });
 const beta = await M.Client.create({ companyName: "Audit Beta", machines: [{ serialNumber: "BM-1", machine: "Macsa ID", usageStatus: "main" }] });
@@ -223,25 +225,28 @@ await test("[FSR-STO-009] receipt: exactly one movement for a part or a consumab
 console.log("Supply and owed stock: 023, 025, 033");
 await test("[FSR-STO-023] one borrow produces one supply, one obligation and one stock issue through the shared Supply workflow (Store has no separate deduction)", async () => {
   const p = ok(await part("e1", { quantity: 8, ownerId: "Audit Beta" }));
-  const body = { goodsSupplied: "Test part", serialNumber: p.serialNumber, quantity: 3, supplyDate: new Date().toISOString().slice(0, 10), clientId: String(acme._id), takenFromClientId: String(beta._id), transferNote: "Borrowed urgently" };
+  const body = { goodsSupplied: "Test part", serialNumber: p.serialNumber, quantity: 3, supplyDate: new Date().toISOString().slice(0, 10), clientId: String(acme._id), takenFromClientId: String(beta._id), storeAllocationId: p.allocationId, transferNote: "Borrowed urgently" };
   assert.equal((await call("e1", "POST", "/supply", body)).status, 403);                    // only Admin / Super Admin may borrow across clients
-  const r = ok(await call("sa1", "POST", "/supply", body));
-  assert.equal(await M.Supply.countDocuments({ serialNumber: p.serialNumber }), 1);
+  const r = ok(await call("sa1", "POST", "/supply", body)); await approve(r);
+  assert.equal(await M.Supply.countDocuments({ "lines.serialNumber": p.serialNumber }), 1); // serial lives on the supply lines
   const ledger = await M.SupplyLedger.find({ serialNumber: p.serialNumber }).lean(); assert.equal(ledger.length, 1); assert.equal(ledger[0].qtyChange, -3); assert.equal(ledger[0].type, "borrowed_out");
   const mv = await M.StockMovement.find({ item: p.itemId, movementType: "supply_issue" }).lean(); assert.equal(mv.length, 1); assert.equal(mv[0].quantityChange, -3);
   assert.equal((await alloc(p.allocationId)).quantity, 5);
-  assert.ok(r._id || r.id);
+  assert.ok(r.approval && (r.approval._id || r.approval.id)); // a Supply borrow answers with its approval record
   const store404 = await call("sa1", "POST", "/store/borrow", {}); assert.equal(store404.status, 404);   // no independent Store borrow endpoint
 });
 await test("[FSR-STO-025][FSR-STO-024] settlement uses the shared repayment workflow: Admin/Super Admin only, same ledger as the Store owed view", async () => {
   const p = ok(await part("e1", { quantity: 6, ownerId: "Audit Beta" }));
-  ok(await call("sa1", "POST", "/supply", { goodsSupplied: "Test part", serialNumber: p.serialNumber, quantity: 4, supplyDate: new Date().toISOString().slice(0, 10), clientId: String(acme._id), takenFromClientId: String(beta._id), transferNote: "Borrow for repay test" }));
+  await approve(ok(await call("sa1", "POST", "/supply", { goodsSupplied: "Test part", serialNumber: p.serialNumber, quantity: 4, supplyDate: new Date().toISOString().slice(0, 10), clientId: String(acme._id), takenFromClientId: String(beta._id), storeAllocationId: p.allocationId, transferNote: "Borrow for repay test" })));
   const owedNow = async () => (await call("e1", "GET", `/store/owed?part=${p.serialNumber}`)).body.totalOwed;
   assert.equal(await owedNow(), 4);
   assert.equal((await call("e1", "POST", "/supply/owed/repay", { clientId: String(beta._id), serialNumber: p.serialNumber, quantity: 1 })).status, 403);
   assert.equal((await call("e1", "GET", "/supply/owed")).status, 200);
-  ok(await call("admin", "POST", "/supply/owed/repay", { clientId: String(beta._id), serialNumber: p.serialNumber, quantity: 1, note: "Returned one" }), 201);
-  assert.equal(await owedNow(), 3); assert.equal((await call("e1", "GET", "/supply/owed")).body.filter((r) => r.serialNumber === p.serialNumber).reduce((s, r) => s + r.owed, 0), 3);
+  // a repayment names its obligation and where the stock comes from: here, General Stock received for this same part
+  ok(await call("e1", "POST", "/store/receipts", { itemId: p.itemId, quantity: 3, receiptReference: code("RCT"), sourceReference: "PO-1", evidenceDescription: "Delivery note 55", receiptDate: new Date().toISOString() }));
+  const gen = await M.StockAllocation.findOne({ item: p.itemId, ownerType: "general" }).lean(); const ob = await M.Obligation.findOne({ sourceItem: p.itemId, status: "open" }).lean();
+  await approve(ok(await call("admin", "POST", "/supply/owed/repay", { obligationId: String(ob._id), quantity: 1, sourceKind: "general_stock", sourceAllocationId: String(gen._id), note: "Returned one" }), 201));
+  assert.equal(await owedNow(), 3); assert.equal((await call("admin", "GET", "/supply/owed")).body.filter((r) => r.serialNumber === p.serialNumber).reduce((s, r) => s + r.owed, 0), 3);
   const hist = (await call("e1", "GET", `/store/${p.itemId}/history`)).body.timeline;                 // repayments appear in the item history (027)
   assert.ok(hist.some((t) => t.type === "repayment" && t.quantity === 1 && t.actor && t.at));
 });
@@ -262,9 +267,9 @@ await test("[FSR-STO-057] a part awaiting Super Admin classification takes part 
     await call("e1", "POST", "/store/requests", { type: "transfer", sourceAllocationId: p.allocationId, destinationAllocationId: dest.allocationId, quantity: 1, reason: "quarantined" }),
     await call("e1", "POST", "/store/requests", { type: "adjustment", allocationId: p.allocationId, delta: 1, reason: "quarantined", evidenceDescription: "count" }),
     await call("e1", "POST", "/store/receipts", { itemId: p.itemId, quantity: 1, receiptReference: code("Q"), sourceReference: "s", evidenceDescription: "ev ev", receiptDate: new Date().toISOString() }),
-    await call("sa1", "POST", "/supply", { goodsSupplied: "x", serialNumber: p.serialNumber, quantity: 1, supplyDate: new Date().toISOString().slice(0, 10), clientId: String(acme._id), sourceAllocationId: p.allocationId }),
+    await call("sa1", "POST", "/supply", { goodsSupplied: "x", serialNumber: p.serialNumber, quantity: 1, supplyDate: new Date().toISOString().slice(0, 10), clientId: String(acme._id), storeAllocationId: p.allocationId }),
   ];
-  blocked.forEach((r, i) => { assert.equal(r.status, 409, `operation ${i}: ${JSON.stringify(r.body)}`); assert.equal(r.body.code, "PART_QUARANTINED", `operation ${i}`); });
+  blocked.forEach((r, i) => { assert.equal(r.status, i === 4 ? 422 /* Supply line error */ : 409, `operation ${i}: ${JSON.stringify(r.body)}`); assert.equal(r.body.code, "PART_QUARANTINED", `operation ${i}`); });
   assert.equal((await alloc(p.allocationId)).quantity, 5);
   const ex = await M.MigrationException.create({ kind: "classification", item: p.itemId, code: "CLASSIFICATION_UNCERTAIN", status: "open" });
   ok(await call("sa1", "POST", `/store/exceptions/${ex._id}/resolve`, { classification: "Main", evidence: "Catalogue page 41" }), 200);

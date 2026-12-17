@@ -9,14 +9,13 @@ import StockAllocation from "../models/StockAllocation.js";
 import StockMovement from "../models/StockMovement.js";
 import StockItemHistory from "../models/StockItemHistory.js";
 import PartAssignment from "../models/PartAssignment.js";
-import Counter from "../models/Counter.js";
 import Client from "../models/Client.js";
 import { MAX_CONSUMABLE_LINES } from "../config/storePolicy.js";
 import { lowStockView } from "../utils/lowStock.js";
 import { normalizeStockCode } from "../utils/normalize.js";
-import { checkSerialForMachine, counterNameFor, formatSerial, parseSerial, prefixForMachine, SerialError } from "../utils/serialFormat.js";
+import { checkSerialForMachine, parseSerial, prefixForMachine, SerialError } from "../utils/serialFormat.js";
 import { err, validateItemFields } from "../utils/storeValidation.js";
-import { allocateSerials, reserveSerials, takenAmong } from "../utils/serial.js";
+import { allocateSerials, claimBlock, raiseSequence, reserveSerials, takenAmong } from "./serialAllocator.js";
 import { assignInTx } from "./assignments.js";
 import { createDoc, fail, getSettings, hasOwn, ownerKeyFor, resolveOwnerId, serializeRow, sessionOptions, toObjectIdOrUndefined, withSession } from "./storeCore.js";
 
@@ -147,20 +146,11 @@ export async function commitImportRows(rows, userId, session, undo, ctx) {
     const mine = registering.filter((r) => prefixForMachine(r.data.machine) === prefix);
     const explicit = mine.filter((r) => r.data.serial);
     const blanks = mine.filter((r) => !r.data.serial);
-    const name = counterNameFor(prefix);
-    const previous = (await withSession(Counter.findById(name).lean(), session))?.seq ?? 0;
-    if (undo) undo.push(() => Counter.collection.updateOne({ _id: name }, { $set: { seq: previous } }));
     const highest = explicit.reduce((m, r) => Math.max(m, parseSerial(r.data.serial)?.seq ?? 0), 0);
-    if (highest) await Counter.findOneAndUpdate({ _id: name }, { $max: { seq: highest } }, { upsert: true, new: true, ...opts });
+    if (highest) await raiseSequence(prefix, highest, { session }); // NFSR-STO-009: only the allocator writes the sequence
     for (const r of explicit) serialOf.set(r.rowNumber, r.data.serial);
     if (blanks.length) {
-      let claimed = null;
-      for (let attempt = 0; attempt < 5 && !claimed; attempt += 1) {
-        const doc = await Counter.findOneAndUpdate({ _id: name }, { $inc: { seq: blanks.length } }, { upsert: true, new: true, ...opts });
-        const candidates = blanks.map((_, i) => formatSerial(prefix, doc.seq - blanks.length + 1 + i));
-        if (!(await takenAmong(candidates, { session })).length) claimed = candidates; // a taken number means the block is not clean: claim another
-      }
-      if (!claimed) throw fail(409, "Could not reserve a contiguous block of serials. Please try again.", "SERIAL_BLOCK_FAILED");
+      const claimed = await claimBlock(prefix, blanks.length, { session }); // one contiguous clean block, same transaction
       blanks.forEach((r, i) => serialOf.set(r.rowNumber, claimed[i]));
     }
   }

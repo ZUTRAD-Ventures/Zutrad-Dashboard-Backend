@@ -87,6 +87,9 @@ stockMovementSchema.index({ seq: 1 }, { unique: true, partialFilterExpression: {
 stockMovementSchema.index({ postedAt: 1, seq: 1 });
 stockMovementSchema.index({ supply: 1, supplyLine: 1, kind: 1 }, { unique: true,
   partialFilterExpression: { kind: { $in: ["supply_out", "supply_reversal_in"] } } });
+// NFSR-SUP-001: per-transaction reconciliation looks movements up by approval and by line.
+stockMovementSchema.index({ approval: 1 });
+stockMovementSchema.index({ supplyLine: 1, kind: 1 });
 immutableRecords(stockMovementSchema, { name: "Stock movement" });
 
 export default mongoose.models.StockMovement || mongoose.model("StockMovement", stockMovementSchema);

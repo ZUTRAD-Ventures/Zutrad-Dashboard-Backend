@@ -8,6 +8,9 @@
     "start": "node server.js",
     "predev": "node scripts/ensure-mongo.mjs",
     "dev": "nodemon server.js",
+    "seed": "node seed.js",
+    "seed:data": "node scripts/seed-data.mjs",
+    "test:seed": "node --test tests/seed-accounts.test.js",
     "test": "node --test --test-concurrency=1 tests/*.test.js",
     "migrate:supply": "node scripts/migrate-supply-approvals.js",
     "check:supply": "node scripts/check-supply-integrity.js",
@@ -17,12 +20,29 @@
     "benchmark:reports": "node scripts/benchmark-reports.js",
     "test:schedule:unit": "node --test tests/schedule-nfsr.unit.test.js",
     "test:schedule": "node tests/schedule-fsr.integration.mjs && node tests/schedule-merged.integration.mjs && node tests/schedule-nfsr-reliability.integration.mjs && node tests/schedule-nfsr-security-audit.integration.mjs && node tests/schedule-nfsr-performance.integration.mjs && npm run test:schedule:unit",
+    "test:supply:nfsr": "python3 tests/supply-import-reader.test.py && node --test tests/supply-staging.test.js tests/supply-import-guards.test.js tests/supply-reconcile.test.js tests/supply-import-lookups.test.js tests/supply-duplicate-warnings.test.js tests/supply-receipt-identity.test.js tests/frontend-upload-transfer.test.mjs tests/frontend-supply-lines-flow.test.mjs tests/supply-stage-timer.test.js",
+    "benchmark:import-validate": "node scripts/benchmarks/import-validate.mjs",
+    "benchmark:upload-stages": "node scripts/benchmarks/upload-stages.mjs",
+    "benchmark:latency": "node scripts/benchmarks/latency-profile.mjs",
+    "test:supply:nfsr:db": "node tests/supply-guarded-decrement.integration.mjs",
+    "test:supply:lock": "node tests/supply-import-lock.integration.mjs",
+    "test:supply:sweep": "node tests/supply-sweep.integration.mjs",
+    "test:supply:archive": "node tests/supply-import-archive.integration.mjs",
+    "benchmark:rename-probe":"node scripts/benchmarks/rename-probe.mjs",
+    "test:supply:upload": "node tests/supply-upload-transfer.integration.mjs",
+    "benchmark:import-memory": "node scripts/benchmarks/import-stream-memory.mjs 500",
     "test:supply:machine": "node tests/supply-machine.integration.mjs",
     "register:machine-parts": "node scripts/register-machine-parts.js",
     "test:supply:additional": "node tests/supply-additional.integration.mjs",
     "test:supply:obligation-rules": "node --test tests/supply-obligation-rules.test.js",
     "migrate:store": "node scripts/migrate-store-to-allocations.js",
     "migrate:store-serials": "node scripts/migrate-store-serials.js",
+    "test:store:nfsr-unit": "node --test tests/stock-reconciliation.unit.test.js tests/db-constraints.unit.test.js tests/keyed-queue.unit.test.js tests/fresh-coalescer.unit.test.js",
+    "benchmark:store": "node scripts/benchmark-store.mjs",
+    "audit:triage": "node scripts/audit-triage.mjs",
+    "test:store:regression": "node scripts/run-store-regression.mjs",
+    "test:store:recon": "node tests/nfsr-sto-reconciliation.integration.mjs",
+    "check:stock": "node scripts/check-stock-reconciliation.js",
     "test:store:serials": "node --test tests/serial.test.js",
     "test:store": "node --test tests/store-requirements.unit.test.js tests/store-fsr-update.unit.test.js tests/serial.test.js",
     "migrate:store-fsr": "node scripts/migrate-store-fsr.js",
@@ -45,7 +65,7 @@
     "jsonwebtoken": "^9.0.3",
     "mongoose": "^8.24.1",
     "multer": "^2.2.0",
-    "fflate": "0.8.2"
+    "fflate": "0.8.4"
   },
   "devDependencies": {
     "nodemon": "^3.1.14"
@@ -53,5 +73,8 @@
   "keywords": [],
   "author": "",
   "license": "ISC",
-  "type": "module"
+  "type": "module",
+  "overrides": {
+    "mongodb": "~6.22.0"
+  }
 }

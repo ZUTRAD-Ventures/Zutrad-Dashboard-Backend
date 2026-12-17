@@ -1,8 +1,11 @@
 // Run with MONGO_TEST_URI pointing to a disposable transaction-enabled server.
 import assert from 'node:assert/strict';
 import {startHarness} from './helpers/harness.mjs';
+import {seedStock,allocationQty} from './helpers/seedStock.mjs';
+import {startFakeClamd} from './helpers/fakeClamd.mjs';
+const clam=await startFakeClamd();
 if(!process.env.MONGO_TEST_URI)throw new Error('Set MONGO_TEST_URI to a disposable replica set.');
-const h=await startHarness({dbName:'zutrad_supply_additional_test',port:5123,users:{sa1:'superadmin',sa2:'superadmin',admin:'administrator',staff:'engineer',owner:'engineer',borrower:'engineer',outsider:'engineer'}});
+const h=await startHarness({dbName:'zutrad_supply_additional_test',port:5123,env:clam.env,users:{sa1:'superadmin',sa2:'superadmin',admin:'administrator',staff:'engineer',owner:'engineer',borrower:'engineer',outsider:'engineer'}});
 const {U,T,BASE,call,test,mongoose,dayKey}=h;
 const load=async n=>(await import(`../models/${n}.js`)).default;
 const [Client,StoreItem,Assignment,Obligation,Ledger,Supply,Approval,Movement]=await Promise.all(['Client','StoreItem','MachineAssignment','Obligation','SupplyLedger','Supply','SupplyApproval','StockMovement'].map(load));
@@ -11,11 +14,11 @@ const {remindObligations}=await import('../services/supply/reminders.js');
 await h.User.updateMany({_id:{$in:[U.admin._id,U.staff._id]}},{$set:{permissions:['supply','store']}});
 const A=await Client.create({companyName:'Lender',machines:[{serialNumber:'M-1',machine:'Savema'}]});
 const B=await Client.create({companyName:'Borrower'});
-const item=async(serialNumber,client=null)=>StoreItem.create({serialNumber,client,machinePart:'Head',machine:'Savema',partNumber:'PN-1',quantity:20});
-const stock=await item('G'),other=await item('A',A._id),assigned=await Assignment.create({client:A._id,machineId:A.machines[0]._id,storeItem:stock._id,ownerUser:U.owner._id,quantity:10});
-const normal={storeItemId:String(stock._id),sourceKind:'general_stock',quantity:2};
-const borrowed={storeItemId:String(other._id),sourceKind:'other_client',takenFromClientId:String(A._id),transferNote:'Urgent need',quantity:5};
-const machine={machineAssignmentId:String(assigned._id),sourceKind:'machine',transferNote:'Urgent need',impactAssessment:'Machine offline',quantity:1};
+// Ported to the rebuilt Store (KNOWN_ISSUES #13): stock lives in StockAllocation, serials are PREFIX-NNNN, lines carry storeAllocationId.
+const gen=await seedStock({serialNumber:'SVM-0001',partNumber:'PN-1',description:'Head',quantity:20});
+const oth=await seedStock({serialNumber:'SVM-0002',partNumber:'PN-1',description:'Head',client:A,quantity:20});
+const GKEY='general',AKEY=`client:${A._id}`;
+const normal={storeItemId:String(gen.item._id),storeAllocationId:String(gen.allocation._id),sourceKind:'general_stock',quantity:2};
 const row=(line,key)=>({clientId:String(B._id),supplyDate:dayKey(0),lines:[line],idempotencyKey:key});
 const good=(r,status)=>{assert.equal(r.status,status,JSON.stringify(r.body));return r.body;};
 const form=async(who,path,fields,evidence=true)=>{const body=new FormData();for(const[k,v]of Object.entries(fields))body.append(k,typeof v==='string'?v:JSON.stringify(v));if(evidence)body.append('files',new Blob(['%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF'],{type:'application/pdf'}),'proof.pdf');const r=await fetch(BASE+path,{method:'POST',headers:{Authorization:`Bearer ${T[who]}`},body});return {status:r.status,body:await r.json()};};
@@ -28,15 +31,15 @@ const sheet=(rows)=>headers+'\n'+rows.map(r=>r.join(',')).join('\n');
 const importCall=async(who,phase,batchId,csv,previewToken='',ack=false)=>{const body=new FormData();body.append('sheet',new Blob([csv],{type:'text/csv'}),'import.csv');body.append('batchId',batchId);body.append('acknowledged',String(ack));if(previewToken)body.append('previewToken',previewToken);const r=await fetch(BASE+'/supply/import/'+phase,{method:'POST',headers:{Authorization:`Bearer ${T[who]}`},body});return {status:r.status,body:await r.json()};};
 const importedRow=(key,code,qty,taken,source,note='',impact='')=>[key,String(B._id),dayKey(0),'part',code,qty,taken,source,note,'',impact,''];
 await test('075 / 065–080: explicit grants, grouped preview, independent approval and replay',async()=>{
- const csv=sheet([importedRow('A','G',2,'','general_stock'),importedRow('B','A',5,String(A._id),'other_client','Urgent need')]);
+ const csv=sheet([importedRow('A','SVM-0001',2,'','general_stock'),importedRow('B','SVM-0002',5,String(A._id),'other_client','Urgent need')]);
  assert.equal((await importCall('staff','preview','staff-001',csv)).status,403);
  await h.User.updateMany({_id:{$in:[U.admin._id,U.staff._id]}},{$addToSet:{permissions:'supply:import'}});
  const staff=good(await importCall('staff','preview','staff-001',csv),200);assert.equal(staff.entries[0].errors.length,0);assert.ok(staff.entries[1].errors.length);
  assert.equal((await importCall('admin','confirm','admin-001',csv)).status,409);
- const preview=good(await importCall('admin','preview','admin-001',csv),200);assert.equal(preview.errors.length,0);assert.equal((await StoreItem.findById(other._id)).quantity,20);
+ const preview=good(await importCall('admin','preview','admin-001',csv),200);assert.equal(preview.errors.length,0);assert.equal((await allocationQty('SVM-0002',AKEY)),20);
  const r=good(await importCall('admin','confirm','admin-001',csv,preview.previewToken),200);assert.equal(r.counts['Awaiting approval'].entries,2);
  const repeated=good(await importCall('admin','confirm','admin-001',csv,preview.previewToken),200);assert.equal(repeated.entries.length,2);
- const id=r.entries.find(e=>e.key==='B').approvalId;assert.equal((await StoreItem.findById(other._id)).quantity,20);good(await decide('sa2',id),200);borrowEntry=(await Approval.findById(id)).subject;ob=await Obligation.findOne({originSupply:borrowEntry});assert.equal(ob.outstanding,5);assert.equal((await StoreItem.findById(other._id)).quantity,15);
+ const id=r.entries.find(e=>e.key==='B').approvalId;assert.equal((await allocationQty('SVM-0002',AKEY)),20);good(await decide('sa2',id),200);borrowEntry=(await Approval.findById(id)).subject;ob=await Obligation.findOne({originSupply:borrowEntry});assert.equal(ob.outstanding,5);assert.equal((await allocationQty('SVM-0002',AKEY)),15);
  assert.equal(await h.Notification.countDocuments({recipient:U.admin._id,event:'supply_borrow_posted',dedupeKey:String(borrowEntry)}),1);
  const cancelled=good(await call('admin','POST','/supply/import/admin-001/cancel',{}),200);assert.equal(cancelled.counts.Posted.entries,1);assert.equal(cancelled.counts.Cancelled.entries,1);
 });
@@ -45,7 +48,7 @@ await test('087 / 013: evidence and separate approval required; write-off reduce
  assert.equal((await form('sa1','/supply/owed/write-off',fields,false)).status,422);assert.equal((await form('sa1','/supply/owed/write-off',{...fields,authorityReference:''})).status,422);
  assert.equal((await form('sa1','/supply/owed/write-off',{...fields,quantity:6})).status,409);
  const req=good(await form('sa1','/supply/owed/write-off',fields),201);assert.equal((await Obligation.findById(ob._id)).outstanding,5);assert.equal((await decide('sa1',req.approval._id)).status,403);good(await decide('sa2',req.approval._id),200);
- assert.equal((await Obligation.findById(ob._id)).outstanding,3);assert.equal(await Movement.countDocuments({}),before);assert.equal((await StoreItem.findById(other._id)).quantity,15);assert.equal(await Ledger.countDocuments({obligation:ob._id,type:'write_off',qtyChange:2}),1);
+ assert.equal((await Obligation.findById(ob._id)).outstanding,3);assert.equal(await Movement.countDocuments({}),before);assert.equal((await allocationQty('SVM-0002',AKEY)),15);assert.equal(await Ledger.countDocuments({obligation:ob._id,type:'write_off',qtyChange:2}),1);
  const list=good(await call('admin','GET','/supply/obligations?status=all'),200);assert.equal(list.find(x=>x.id===String(ob._id)).settlementStatus,'Partially Settled');
 });
 await test('010 / 014: detailed owed and immutable, filtered ledger',async()=>{
@@ -70,7 +73,7 @@ await test('019: approved batch independently rechecks items; failed item unchan
  const batch=good(await form('sa1','/supply/bulk-reversals',fields),201);assert.equal((await Supply.findById(a.supply._id)).status,'posted');assert.equal((await decide('sa1',batch.approval._id)).status,403);
  // Competing pending individual request blocks one item after preview.
  good(await form('sa1',`/supply/${b.supply._id}/reversals`,{lineIds:[b.supply.lines[0]._id],reasonType:'returned_goods',reason:'Competing request',confirmed:true,restoreStock:true}),201);
- const before=(await StoreItem.findById(stock._id)).quantity;good(await decide('sa2',batch.approval._id),200);await processBatch(batch.approval._id);await processBatch(batch.approval._id);
- const final=await Approval.findById(batch.approval._id);assert.deepEqual(final.result.items.map(i=>i.status),['succeeded','failed']);assert.equal((await Supply.findById(a.supply._id)).status,'reversed');assert.equal((await Supply.findById(b.supply._id)).status,'posted');assert.equal((await StoreItem.findById(stock._id)).quantity,before+2);
+ const before=(await allocationQty('SVM-0001',GKEY));good(await decide('sa2',batch.approval._id),200);await processBatch(batch.approval._id);await processBatch(batch.approval._id);
+ const final=await Approval.findById(batch.approval._id);assert.deepEqual(final.result.items.map(i=>i.status),['succeeded','failed']);assert.equal((await Supply.findById(a.supply._id)).status,'reversed');assert.equal((await Supply.findById(b.supply._id)).status,'posted');assert.equal((await allocationQty('SVM-0001',GKEY)),before+2);
 });
-await h.finish();
+await h.finish();clam.close();

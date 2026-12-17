@@ -71,6 +71,7 @@ SupplyLedgerSchema.index({ relatedSupply: 1, relatedLine: 1, type: 1 });
 SupplyLedgerSchema.index({ client: 1, serialNumber: 1 });
 SupplyLedgerSchema.index({ relatedSupply: 1 });
 SupplyLedgerSchema.index({ obligation: 1, type: 1 });
+SupplyLedgerSchema.index({ approval: 1 }); // NFSR-SUP-001 per-transaction reconciliation
 SupplyLedgerSchema.index({ reverses: 1 }, { unique: true, sparse: true }); // a settlement can be reversed once
 
 SupplyLedgerSchema.plugin(immutableRecords, {name: "Supply ledger"});
