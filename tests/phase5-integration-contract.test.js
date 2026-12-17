@@ -1,10 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import path from 'node:path';
+import {FRONTEND_SRC} from './helpers/frontendPath.mjs';
 import {assessCutover} from '../utils/migrationPreflight.js';
 import {runListQuery} from '../utils/storeQuery.js';
 import {approvedMovement} from '../services/supply/allocationContract.js';
 const read=p=>readFileSync(new URL(`../${p}`,import.meta.url),'utf8');
+// frontend files are located by tests/helpers/frontendPath.mjs (works for the checkpoint layout and for side-by-side repos)
+const readFront=p=>readFileSync(path.join(FRONTEND_SRC,p),'utf8');
 const item={_id:'i',itemType:'Part',classification:'Main',serialNumber:'SV-0001',machine:'Savema'};
 const a={_id:'a',item:'i',ownerType:'client',ownerId:'c',ownerKey:'client:c',quantity:4,assignedQuantity:2};
 const b={_id:'b',item:'i',ownerType:'general',ownerId:null,ownerKey:'general',quantity:3,assignedQuantity:0};
@@ -22,6 +26,6 @@ const ctx={session:{inTransaction:()=>true},actor:{id:'reviewer',role:'superadmi
 const params={allocation:a,item,delta:2,kind:'repayment_receipt_in',approval:'p',obligation:'o',balance:6,seq:1};
 test('receipt reference shares globally unique Store receipt reference',()=>{const m=approvedMovement(ctx,{...params,receiptReference:'R1'});assert.equal(m.supplyReceiptReference,'R1');assert.equal(m.receiptReference,'R1');});
 test('settlement inverse preserves original immutable movement and new pair references',()=>{const m=approvedMovement(ctx,{...params,kind:'settlement_reversal_out',delta:-2,balance:2,pairId:'pair',sourceAllocation:'a',destinationAllocation:'b',reversesMovement:'old'});assert.equal(m.reversesMovement,'old');assert.equal(m.balanceBefore,4);assert.equal(m.pairId,'pair');assert.equal(m.destinationAllocation,'b');});
-test('routes, import and frontend use explicit source allocation contracts (source)',()=>{const source=read('routes/supply.js'),workflow=read('../frontend/src/scenes/supply/supply.workflow.jsx');assert.match(source,/storeAllocationId:a\._id/);assert.match(source,/sourceAllocationId: req\.body\.sourceAllocationId/);assert.match(workflow,/storeAllocationId:s\.storeAllocationId/);assert.match(workflow,/sourceAllocationId:sourceItemId/);assert.match(read('services/supply/imports.js'),/StockAllocation\.find/);assert.doesNotMatch(source,/^<<<<<<< /m);assert.doesNotMatch(read('routes/store.js'),/^<<<<<<< /m);});
+test('routes, import and frontend use explicit source allocation contracts (source)',()=>{const source=read('routes/supply.js'),workflow=readFront('scenes/supply/supply.workflow.jsx');assert.match(source,/storeAllocationId:a\._id/);assert.match(source,/sourceAllocationId: req\.body\.sourceAllocationId/);assert.match(workflow,/storeAllocationId:s\.storeAllocationId/);assert.match(workflow,/sourceAllocationId:sourceItemId/);assert.match(read('services/supply/importLookups.js'),/StockAllocation\.find/);assert.doesNotMatch(source,/^<<<<<<< /m);assert.doesNotMatch(read('routes/store.js'),/^<<<<<<< /m);});
 test('all four handlers require transaction and carry allocation provenance (source)',()=>{for(const h of ['repayment','supplyReversal','settlementReversal','writeOff']){const s=read(`services/supply/handlers/${h}.js`);assert.match(s,/requireStockTransaction\(ctx\)/);assert.match(s,/sourceAllocation/);}assert.doesNotMatch(read('services/supply/lifecycle.js').split('export const withdrawRequest')[1],/decision ===/);});
-test('machine notification contact is explicit, Super Admin-only and audited in a transaction (source)',()=>{const s=read('routes/storeAssign.js'),ui=read('../frontend/src/scenes/store/StoreItemDetails.jsx');assert.match(s,/router\.patch\("\/:aid\/notification-contact", verifyToken, requireSuperAdmin/);assert.match(s,/session\?\.inTransaction/);assert.match(s,/User\.findOne\(\{_id:ownerUser,\.\.\.ELIGIBLE\}/);assert.match(s,/store\.assignment\.notification_contact/);assert.match(ui,/assignmentId\}\/notification-contact/);assert.match(read('routes/supply.js'),/!isMachineActive\(m,c\)/);});
+test('machine notification contact is explicit, Super Admin-only and audited in a transaction (source)',()=>{const s=read('routes/storeAssign.js'),ui=readFront('scenes/store/StoreItemDetails.jsx');assert.match(s,/router\.patch\("\/:aid\/notification-contact", verifyToken, requireSuperAdmin/);assert.match(s,/session\?\.inTransaction/);assert.match(s,/User\.findOne\(\{_id:ownerUser,\.\.\.ELIGIBLE\}/);assert.match(s,/store\.assignment\.notification_contact/);assert.match(ui,/assignmentId\}\/notification-contact/);assert.match(read('routes/supply.js'),/!isMachineActive\(m,c\)/);});

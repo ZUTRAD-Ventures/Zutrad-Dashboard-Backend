@@ -83,5 +83,5 @@ test('merged manifest retains both branches scripts and exact locked dependencie
   assert.deepEqual(pkg.dependencies,lock.packages[''].dependencies);
   assert.deepEqual(pkg.devDependencies,lock.packages[''].devDependencies);
   for(const s of ['test:supply','test:supply:machine','test:supply:additional','migrate:supply','check:supply','register:machine-parts','test:store','test:store:integration','test:store:audit','trace','migrate:store-fsr','test:schedule','migrate:reports'])assert.ok(pkg.scripts[s],s);
-  assert.equal(lock.packages['node_modules/fflate'].version,'0.8.2');
+  assert.equal(lock.packages['node_modules/fflate'].version,pkg.dependencies.fflate); // CP050: follows the exact pin (CP043 updated fflate 0.8.2 -> 0.8.4 for security)
 });

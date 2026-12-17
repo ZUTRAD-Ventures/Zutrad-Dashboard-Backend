@@ -81,10 +81,10 @@ async function main(){
   for(const model of Object.values(mongoose.models)) await model.init();
   await ensureMachineCategories(); await ensureSerialCounters(); await initializeSerialMigrationGate();
   const specs=[
-    [emailFor('superadmin','taoheed1414@gmail.com'),'Super','Admin','superadmin',[]],
-    [emailFor('administrator','lewinauthur@gmail.com'),'Demo','Admin','administrator',['store','supply','maintenance','reports','reportSubmit','reportExport','store:import','store:export','supply:import','supply:export','schedule:import','schedule:export']],
-    [emailFor('engineer','lltaoheedll@gmail.com'),'Demo','Engineer','engineer',['reports','maintenance','reportSubmit','schedule:export']],
-    [emailFor('management','genshinauthur@gmail.com'),'Demo','Management','management',['reports','supply','reportSubmit','supply:export']],
+    [emailFor('superadmin','superadmin@example.test'),'Super','Admin','superadmin',[]],
+    [emailFor('administrator','administrator@example.test'),'Demo','Admin','administrator',['store','supply','maintenance','reports','reportSubmit','reportExport','store:import','store:export','supply:import','supply:export','schedule:import','schedule:export']],
+    [emailFor('engineer','engineer@example.test'),'Demo','Engineer','engineer',['reports','maintenance','reportSubmit','schedule:export']],
+    [emailFor('management','management@example.test'),'Demo','Management','management',['reports','supply','reportSubmit','supply:export']],
   ];
   if(second)specs.push(['second-superadmin@example.test','Second','Reviewer','superadmin',[]]);
   if(new Set(specs.map(x=>x[0])).size!==specs.length)throw Error('Each demo account needs a different email address.');

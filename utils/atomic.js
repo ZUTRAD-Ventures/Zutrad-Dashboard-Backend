@@ -13,6 +13,7 @@ import { maybeFail } from "./faultInjection.js";
 // reported as failed; once the commit itself has started it is allowed to finish
 // (bounded by maxCommitTimeMS), so a "failed" answer is never followed by a commit.
 import { Abort } from "./abort.js";
+import { acquireKeys } from "./keyedQueue.js";
 export { Abort };
 
 export const TRANSITION_BUDGET_MS = Number(process.env.SCHEDULE_TRANSITION_BUDGET_MS) || 1500;
@@ -39,7 +40,16 @@ const makeCtx = (budgetMs) => {
   return ctx;
 };
 
-export const runAtomic = async (work, { budgetMs = TRANSITION_BUDGET_MS, requireTransaction = false } = {}) => {
+// `lockKey` (optional, string or array): saves with the same key wait for each other in this
+// process (NFSR-STO-008), so the transaction budget below starts only when the save really begins.
+export const runAtomic = async (work, { lockKey, lockWaitMs = 30000, ...options } = {}) => {
+  if (!lockKey) return runAtomicNow(work, options);
+  let release;
+  try { release = await acquireKeys(lockKey, lockWaitMs); } catch { throw tooSlow(); }
+  try { return await runAtomicNow(work, options); } finally { release(); }
+};
+
+const runAtomicNow = async (work, { budgetMs = TRANSITION_BUDGET_MS, requireTransaction = false } = {}) => {
   const ctx = makeCtx(budgetMs);
   let session;
   let timer;

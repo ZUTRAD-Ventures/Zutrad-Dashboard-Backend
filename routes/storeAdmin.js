@@ -91,7 +91,7 @@ const scopedOwed = async (req) => {
   const rows = view.rows.filter((r) => rowInScope(scope, { machineCategory: r.machineCategory, ownerId: r.clientId }));
   return { rows, totalOwed: rows.reduce((s, r) => s + r.owed, 0) };
 };
-router.get("/owed", verifyToken, requireAdmin, requireAnyPermission(["supply", "store"]), async (req, res) => {
+router.get("/owed", verifyToken, requireAnyPermission(["supply", "store"]), async (req, res) => {
   try { res.json(await scopedOwed(req)); }
   catch (err) { send(res, err); }
 });

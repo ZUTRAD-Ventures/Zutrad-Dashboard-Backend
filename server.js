@@ -2,6 +2,7 @@ import "dotenv/config";
 import express from "express";
 import cors from "cors";
 import { prepareIndexes } from "./utils/startupIndexes.js";
+import { applyDbConstraints } from "./utils/dbConstraints.js";
 import connectDB from "./config/db.js";
 import authRoutes from "./routes/auth.js";
 import clientRoutes from "./routes/client.js";
@@ -40,7 +41,7 @@ import PartAssignment from "./models/PartAssignment.js";
 import StoreImportBatch from "./models/StoreImportBatch.js";
 import MigrationException from "./models/MigrationException.js";
 import { ensureMachineCategories } from "./services/machineCategories.js";
-import { ensureSerialCounters } from "./utils/serial.js";
+import { ensureSerialCounters } from "./services/serialAllocator.js";
 import mongoose from "mongoose";
 import Supply from "./models/Supply.js";
 import SupplyApproval from "./models/SupplyApproval.js";
@@ -60,6 +61,7 @@ const STOCK_MODELS = [StoreItem, StockAllocation, StockMovement, StockOperationR
 async function start() {
   await connectDB();
   await prepareIndexes({ scheduleModels: SCHEDULE_MODELS, stockModels: STOCK_MODELS });
+  if (process.env.STORE_DB_VALIDATORS !== "0") await applyDbConstraints(mongoose.connection.db); // NFSR-STO-002 (set STORE_DB_VALIDATORS=0 to skip)
   await ensureMachineCategories();
   await ensureSerialCounters();
   await initializeSerialMigrationGate();

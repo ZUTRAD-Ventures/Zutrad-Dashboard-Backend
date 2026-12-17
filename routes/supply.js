@@ -1,11 +1,16 @@
 import {retentionDate} from "../utils/supplyLifecyclePolicy.js";
 import jwt from "jsonwebtoken";
 import {createHash} from "node:crypto";
-import os from "node:os";
 import {validateImport,publicPreview,confirmImport,batchReport,cancelImport} from "../services/supply/imports.js";
 import SupplyImportBatch from "../models/SupplyImportBatch.js";
+import {populateHistoryRows} from "../services/supply/populateRows.js";
 import {mayReadSupply,wideScope,mayExport,mayImport,postedScope,historyScope,canReadEntry,filteredHistory,fullMatchingEntries,csvHistory,legacyDefaultEntries} from "../services/supply/history.js";
 import {enforceLimits,inspectAttachment,attachmentOf,uploadErrorBody,removalBlocker} from "../services/supply/attachments.js";
+import {storageKey,promote} from "../services/supply/stagingStore.js";
+import {stageTimer} from "../services/supply/stageTimer.js";
+import {importStorage,IMPORT_TOO_LARGE_TEXT,IMPORT_PACKAGE_LIMIT} from "../services/supply/importStorage.js";
+import {acquireImportLock,mongoLockRepo} from "../services/supply/importLock.js";
+import SupplyImportLock from "../models/SupplyImportLock.js";
 import AuditLog from "../models/AuditLog.js";
 import {runStockAtomic as runAtomic} from "../utils/atomic.js";
 import express from "express";
@@ -37,7 +42,7 @@ import { ledgerView } from "../services/supply/ledgerView.js";
 import { obligationStatus } from "../utils/supplyObligationRules.js";
 import { getReminderSettings, updateReminderSettings } from "../services/supply/reminders.js";
 import { listPeriods, createPeriod, closePeriod, requestReopen, decideReopen, lockPeriod } from "../services/supply/periods.js";
-import { previewBatch } from "../services/supply/handlers/bulkReversal.js";
+import { previewBatch, processQueuedBatches } from "../services/supply/handlers/bulkReversal.js";
 import User from "../models/User.js";
 import { ELIGIBLE } from "../utils/notify.js";
 import { notifyApprovers, notifyRequester } from "../services/supply/notify.js";
@@ -51,14 +56,15 @@ const __dirname  = path.dirname(__filename);
 // ── upload directory -created at startup if missing ─────────────────────────
 const UPLOAD_DIR = path.join(__dirname, "../../uploads/supply");
 if (!fs.existsSync(UPLOAD_DIR)) fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+// Private staging area (NFSR-SUP-003): uploads land here first and are never served from here.
+export const STAGING_ROOT = path.join(__dirname, "../../uploads/supply-staging");
+fs.mkdirSync(STAGING_ROOT, { recursive: true, mode: 0o700 });
 
 // ── multer -disk storage with unique filenames to avoid collisions ───────────
 const storage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, UPLOAD_DIR),
-  filename:    (_req,  file, cb) => {
-    const unique = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
-    cb(null, `${unique}${path.extname(file.originalname)}`);
-  },
+  destination: (_req, _file, cb) => cb(null, STAGING_ROOT),
+  // Generated key (UUID + allowlisted canonical extension): the client name never reaches the file system.
+  filename:    (_req,  file, cb) => cb(null, storageKey(file.originalname)),
 });
 
 const MAX_UPLOAD_MB = 100;
@@ -74,6 +80,11 @@ const upload = multer({
   },
 });
 
+// Removes one uploaded file. multer can hand back an entry WITHOUT a path (a file that was still arriving when the
+// client dropped the connection); fs.unlink(undefined) throws synchronously inside a callback and used to crash the
+// whole server (KNOWN_ISSUES #20). Never throws.
+const removeUploaded = (f) => { try { if (f && typeof f.path === "string" && f.path) fs.unlink(f.path, () => {}); } catch { /* best effort */ } };
+
 // ── handleUpload ───────────────────────────────────────────────────────────────
 // Wraps multer so that ANY upload error (MulterError, blocked file type, file
 // too large, etc.) is returned as a proper JSON 400 response instead of
@@ -83,7 +94,7 @@ const handleUpload = (req, res, next) => {
   upload.array("files", 10)(req, res, (err) => {
     if (!err) return next();
 
-    (req.files||[]).forEach(f=>fs.unlink(f.path,()=>{}));
+    (req.files||[]).forEach(removeUploaded);
     // Log the real error server-side so it's easy to diagnose in the console.
     console.error("[supply upload error]", err.message);
 
@@ -109,18 +120,24 @@ const handleUpload = (req, res, next) => {
 // fails closed without a configured scanner and would block Supply; see the traceability doc.)
 const verifyUploads = async (req, res, next) => {
   try {
+    // KNOWN_ISSUES #36: per-stage timing of everything after the bytes arrived (logs only when slow or SUPPLY_STAGE_LOG=1)
+    const timer = stageTimer(`${req.method} ${req.baseUrl||''}${req.path}`);
+    req.stageTimer = timer;
+    res.on("finish", () => timer.done());
     enforceLimits(req.files||[]);
-    for(const file of req.files||[]) await inspectAttachment(file);
+    for(const file of req.files||[]) await inspectAttachment(file, timer);
+    for(const file of req.files||[]) await promote(file, UPLOAD_DIR);   // verified + scanned -> evidence dir; only DB-referenced files are ever served
+    timer.mark("promote");
     next();
   } catch (err) {
-    (req.files || []).forEach((f) => fs.unlink(f.path, () => {}));
+    (req.files || []).forEach(removeUploaded);
     if(err instanceof Abort)return res.status(err.status).json(err.body);
     sendFailure(res, err, "supply upload check");
   }
 };
 
 // ── helpers ───────────────────────────────────────────────────────────────────
-const dropFiles = (req) => (req.files || []).forEach((f) => fs.unlink(f.path, () => {}));
+const dropFiles = (req) => (req.files || []).forEach(removeUploaded);
 
 // Turns a thrown Abort (a refused request with a code) into its JSON answer and
 // anything unexpected into a safe message. Files uploaded for a refused request are removed.
@@ -218,7 +235,7 @@ const pendingReversalIds = async (ids) =>
 const history = async(req,{legacy=false,fullEntries=false}={})=>{
   const actor=actorOf(req);if(!mayReadSupply(actor))throw fail(403,"SUPPLY_REQUIRED","Supply access required.");
   const filter=legacy&&req.query.status===undefined?postedScope(actor):historyScope(actor);
-  const rows=await populateSupply(Supply.find(filter).sort({createdAt:-1,_id:-1})).lean();
+  const rows=await populateHistoryRows(await Supply.find(filter).sort({createdAt:-1,_id:-1}).lean()); // NFSR-SUP-004: batched lookups instead of 8 populate paths
   const pending=await pendingReversalIds(rows.map(r=>r._id));
   const entries=rows.filter(r=>canReadEntry(actor,r)).map(r=>serializeSupply(r,pending));
   const query=legacy?req.query:{...req.query,status:req.query.status??"posted,reversed"};
@@ -450,6 +467,8 @@ const decide = (decision) => guarded(async (req, res) => {
   const approval = await decideRequest(req.params.id, decision, note, actorOf(req));
   await notifyRequester(approval);
   res.json({ message: decision === "approve" ? (approval.kind === REQUEST_KINDS.BULK_REVERSAL ? "Batch approved; independent items are queued for processing." : "Approved and posted.") : "Rejected. Nothing was posted.", approval });
+  // NFSR-SUP-008: start processing now instead of waiting up to a minute for the next scheduler tick (the tick still resumes anything left)
+  if (decision === "approve" && approval.kind === REQUEST_KINDS.BULK_REVERSAL) setImmediate(() => processQueuedBatches().catch((e) => console.error("[supply batches]", e.message)));
 });
 router.post("/approvals/:id/approve", verifyToken, decide("approve"));
 router.post("/approvals/:id/reject", verifyToken, decide("reject"));
@@ -482,6 +501,7 @@ const viaEntry = (action) => guarded(async (req, res) => {
 // the first request.
 const submit = (kind, build) => guarded(async (req, res) => {
   const { approval, replayed } = await submitRequest(kind, build(req), actorOf(req), req.files || []);
+  req.stageTimer?.mark("db-commit");
   if (replayed) dropFiles(req);
   else await notifyApprovers(approval);
   const extra = kind === REQUEST_KINDS.SUPPLY && approval.subject
@@ -491,16 +511,24 @@ const submit = (kind, build) => guarded(async (req, res) => {
 
 // Import uses transient disk staging. Preview never persists a supply or evidence link.
 const importAccess=(req,res,next)=>mayImport(actorOf(req))?next():res.status(403).json({message:"Explicit Supply import permission required."});
+// One import per user at a time (NFSR-SUP-017). Acquired before any bytes are read; released by runImport's
+// finally (or on every early exit below). A crashed worker's lock expires by TTL.
+const lockRepo=mongoLockRepo(SupplyImportLock);
+const importExclusive=async(req,res,next)=>{
+  try{req.importLock=await acquireImportLock(lockRepo,new mongoose.Types.ObjectId(String(req.userId)));next();}
+  catch(e){if(e instanceof Abort)return res.status(e.status).json(e.body);sendFailure(res,e,"supply import lock");}
+};
+const releaseImport=req=>req.importLock?.release();
 const importUpload=(req,res,next)=>{
-  if(Number(req.headers["content-length"])>510*1024*1024)return res.status(413).json({message:"Import request too large."});
-  req.importTemp=fs.mkdtempSync(path.join(os.tmpdir(),"zutrad-import-"));
+  // 2 MB allowance for multipart framing; the exact 500 MB package limit is enforced while streaming.
+  if(Number(req.headers["content-length"])>IMPORT_PACKAGE_LIMIT+2*1024*1024){releaseImport(req);return res.status(413).json({code:"IMPORT_TOO_LARGE",message:IMPORT_TOO_LARGE_TEXT});}
+  req.importTemp=fs.mkdtempSync(path.join(STAGING_ROOT,"import-"));   // private staging, swept after <24 h even if the process dies
   const cleanup=()=>fs.rm(req.importTemp,{recursive:true,force:true},()=>{});
   res.on("finish",cleanup);res.on("close",cleanup);
-  const tempStorage=multer.diskStorage({destination:(_r,_f,cb)=>cb(null,req.importTemp),filename:(_r,_f,cb)=>cb(null,new mongoose.Types.ObjectId().toString())});
-  multer({storage:tempStorage,limits:{fileSize:500*1024*1024,files:501,fields:5,fieldSize:1024}}).fields([{name:"sheet",maxCount:1},{name:"attachments",maxCount:500}])(req,res,err=>{
-    if(err)return res.status(400).json({message:"Import upload exceeds file or field limits."});
-    const sheet=req.files?.sheet?.[0],atts=req.files?.attachments??[];
-    if(!sheet||sheet.size>5*1024*1024||atts.reduce((n,f)=>n+f.size,0)>500*1024*1024)return res.status(422).json({message:"Spreadsheet maximum 5 MB; attachment batch maximum 500 MB."});next();
+  multer({storage:importStorage({dir:req.importTemp}),limits:{files:501,fields:5,fieldSize:1024}}).fields([{name:"sheet",maxCount:1},{name:"attachments",maxCount:500}])(req,res,err=>{
+    if(err){releaseImport(req);return err.code==="IMPORT_TOO_LARGE"?res.status(413).json({code:"IMPORT_TOO_LARGE",message:IMPORT_TOO_LARGE_TEXT}):res.status(400).json({message:"Import upload exceeds file or field limits."});}
+    const sheet=req.files?.sheet?.[0];
+    if(!sheet||sheet.size>5*1024*1024){releaseImport(req);return res.status(422).json({message:"Spreadsheet maximum 5 MB; import package maximum 500 MB."});}next();
   });
 };
 // A confirmation must refer to the exact previously previewed payload. Revalidation
@@ -518,16 +546,19 @@ const runImport=(confirm)=>async(req,res)=>{
     const digest=await importDigest(req);
     if(confirm){const prior=await SupplyImportBatch.findOne({actor:req.userId,batchId});if(prior){
       if(prior.digest&&prior.digest!==digest)throw fail(409,'BATCH_PAYLOAD_CHANGED','Batch ID belongs to different files.');
-      const report=await batchReport(prior);if(report.status!=='interrupted')return res.json(report);
+      const report=await batchReport(prior);if(report.status!=='interrupted'){await releaseImport(req);return res.json(report);}
     }}
     if(confirm){let token;try{token=jwt.verify(req.body.previewToken,process.env.JWT_SECRET,{algorithms:["HS256"]});}catch{throw fail(409,"PREVIEW_REQUIRED","Preview the current files before confirming.");}
       if(token.purpose!=="supply-import"||token.actor!==String(req.userId)||token.batchId!==batchId||token.digest!==digest)throw fail(409,"PREVIEW_REQUIRED","The import files changed. Preview them again.");}
     const preview=await validateImport(req.files.sheet[0],req.files.attachments??[],req.importTemp,actorOf(req));
-    res.json(confirm?await confirmImport(preview,batchId,actorOf(req),req.body.acknowledged==="true",UPLOAD_DIR,digest):{...publicPreview(preview),previewToken:jwt.sign({purpose:"supply-import",actor:String(req.userId),batchId,digest},process.env.JWT_SECRET,{expiresIn:"30m"})});
-  }catch(e){if(e instanceof Abort)return res.status(e.status).json(e.body);sendFailure(res,e,"supply import");}
+    const out=confirm?await confirmImport(preview,batchId,actorOf(req),req.body.acknowledged==="true",UPLOAD_DIR,digest):{...publicPreview(preview),previewToken:jwt.sign({purpose:"supply-import",actor:String(req.userId),batchId,digest},process.env.JWT_SECRET,{expiresIn:"30m"})};
+    // Release BEFORE responding: a client that sends its next request as soon as it has this response must not hit our own lock (NFSR-SUP-017; found by the supply-additional DB suite).
+    await releaseImport(req);res.json(out);
+  }catch(e){await releaseImport(req);if(e instanceof Abort)return res.status(e.status).json(e.body);sendFailure(res,e,"supply import");}
+  finally{await releaseImport(req);}
 };
-router.post("/import/preview",verifyToken,importAccess,importUpload,runImport(false));
-router.post("/import/confirm",verifyToken,importAccess,importUpload,runImport(true));
+router.post("/import/preview",verifyToken,importAccess,importExclusive,importUpload,runImport(false));
+router.post("/import/confirm",verifyToken,importAccess,importExclusive,importUpload,runImport(true));
 router.get("/import/:batchId",verifyToken,importAccess,guarded(async(req,res)=>{const b=await SupplyImportBatch.findOne({actor:req.userId,batchId:req.params.batchId});if(!b)throw fail(404,"NOT_FOUND","Import batch not found.");res.json(await batchReport(b));}));
 router.post("/import/:batchId/cancel",verifyToken,importAccess,guarded(async(req,res)=>{const b=await SupplyImportBatch.findOne({actor:req.userId,batchId:req.params.batchId});if(!b)throw fail(404,"NOT_FOUND","Import batch not found.");res.json(await cancelImport(b,actorOf(req)));}));
 // The previous one-row JSON endpoint would bypass the mandatory preview and file limits.
@@ -609,4 +640,5 @@ router.post("/bulk-delete", verifyToken, requireSuperAdmin, guarded(async (req, 
   res.json({ message: `${await deleteUnposted(ids)} entries deleted.` });
 }));
 
+export const _populateSupplyForTests = populateSupply;
 export default router;

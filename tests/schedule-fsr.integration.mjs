@@ -26,7 +26,7 @@ const U = { sa1: await mk("Sa1", "superadmin"), sa2: await mk("Sa2", "superadmin
   admin: await mk("Adm", "administrator"), e1: await mk("Eng1", "engineer"), e2: await mk("Eng2", "engineer") };
 const tok = Object.fromEntries(Object.entries(U).map(([k, u]) => [k, jwt.sign({ id: String(u._id), role: u.role, permissions: [] }, SECRET)]));
 
-const server = spawn("node", ["server.js"], { env: { ...process.env, PORT, MONGO_URI: URI, JWT_SECRET: SECRET }, stdio: "ignore" });
+const server = spawn("node", ["server.js"], { env: { ...process.env, PORT, MONGO_URI: URI, MONGODB_URI: URI, JWT_SECRET: SECRET }, stdio: "ignore" });
 const stop = async () => { server.kill(); await mongoose.disconnect(); };
 process.on("exit", () => server.kill());
 for (let i = 0; i < 50; i++) { try { await fetch(`${BASE}/schedules/config`); break; } catch { await new Promise((r) => setTimeout(r, 200)); } }

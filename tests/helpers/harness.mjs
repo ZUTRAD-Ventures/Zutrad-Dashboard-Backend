@@ -11,7 +11,12 @@ import assert from "node:assert/strict";
 import mongoose from "mongoose";
 import jwt from "jsonwebtoken";
 
-export const startHarness = async ({ dbName, port, env = {}, users = null }) => {
+export const startHarness = async ({ dbName, port, env: extraEnv = {}, users = null, clamd = false }) => {
+  // clamd:true starts tests/helpers/fakeClamd.mjs (random port) and points the server at it, so suites that upload evidence
+  // do not fail closed (503 SCAN_FAILED) on a machine without ClamAV. Suites that need the scanner address themselves
+  // (e.g. a custom "decide" function) start it and pass env: clam.env instead.
+  const fake = clamd ? await (await import("./fakeClamd.mjs")).startFakeClamd() : null;
+  const env = { ...(fake ? fake.env : {}), ...extraEnv };
   if (!/_test$/.test(dbName)) throw new Error("test database names must end in _test");
   const base = new URL(process.env.MONGO_TEST_URI || "mongodb://127.0.0.1:27017/x_test");
   base.pathname = `/${dbName}`;
@@ -44,15 +49,17 @@ export const startHarness = async ({ dbName, port, env = {}, users = null }) => 
   let server;
   const boot = async () => {
     server = spawn("node", ["server.js"], {
-      env: { ...process.env, PORT: String(port), MONGO_URI: URI, JWT_SECRET: SECRET, SCHEDULE_FAULT_INJECTION: "1", ...env },
-      stdio: "ignore",
+      env: { ...process.env, PORT: String(port), MONGO_URI: URI, MONGODB_URI: URI, JWT_SECRET: SECRET, SCHEDULE_FAULT_INJECTION: "1", ...env },
+      stdio: process.env.HARNESS_LOG ? ["ignore", "inherit", "inherit"] : "ignore",
     });
     for (let i = 0; i < 80; i++) { try { await fetch(`${BASE}/schedules/config`); return; } catch { await new Promise((r) => setTimeout(r, 150)); } }
   };
+  // CP010 (Store): refuse to run if something already answers on the port, otherwise the tests would talk to that other server and its database.
+  if (await fetch(`${BASE}/schedules/config`).then(() => true, () => false)) { await fake?.close(); throw new Error(`port ${port} is already in use by another server; stop it before running this test`); }
   await boot();
   process.on("exit", () => server?.kill());
   const restart = async () => { server.kill(); await new Promise((r) => setTimeout(r, 400)); await boot(); };
-  const stop = async () => { server.kill(); await mongoose.disconnect(); };
+  const stop = async () => { server.kill(); await mongoose.disconnect(); await fake?.close(); };
 
   const call = async (who, method, path, body, { raw = false, token = undefined } = {}) => {
     const headers = { "Content-Type": "application/json" };
@@ -62,6 +69,16 @@ export const startHarness = async ({ dbName, port, env = {}, users = null }) => 
     if (raw) return { status: r.status, text: await r.text(), headers: r.headers };
     return { status: r.status, body: await r.json().catch(() => ({})) };
   };
+  // CP029 safety guard: the spawned server must be on the TEST database. If a token for a user that exists in the test
+  // database is rejected as "account no longer exists", the server is connected somewhere else (e.g. a MONGODB_URI in .env).
+  {
+    const probeUser = Object.keys(T)[0];
+    const probe = await call(probeUser, "GET", "/schedules");
+    if (probe.status === 401 && /no longer exists/i.test(JSON.stringify(probe.body))) {
+      server.kill(); await mongoose.disconnect();
+      throw new Error("ABORTED: the test server is NOT using the test database " + URI.replace(/\/\/[^@]*@/, "//***@") + " (a test user was not found). Check .env for MONGODB_URI/MONGO_URI overrides. Nothing was tested.");
+    }
+  }
   const dayKey = (offset) => { const d = new Date(); d.setUTCDate(d.getUTCDate() + offset); return time.businessTodayKey(d); };
   const OK = { confirmDuplicate: true, confirmNonWorkingDay: true };
   let n = 0;

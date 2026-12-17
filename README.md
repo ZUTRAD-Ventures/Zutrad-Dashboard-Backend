@@ -1,4 +1,4 @@
-> **Checkpoint 003 development warning:** This combined backend has six intentional unresolved model/route conflicts. Do not start or migrate it. Read [CHECKPOINT_STATUS.md](CHECKPOINT_STATUS.md) before using the original setup instructions below.
+> **Status:** all NFSR-SUP code is implemented; the owner-run verification steps (Atlas, Chrome, nginx, ClamAV, user study) are still open. Current status, test results and next steps are in the `_development` folder (kept next to this backend folder): start with `_development/HANDOVER.md`. The old "Checkpoint 003/006" warning that used to be here was superseded and is kept for history in [docs/CHECKPOINT_STATUS.md](docs/CHECKPOINT_STATUS.md).
 
 # Zutrad Backend
 
@@ -71,6 +71,19 @@ The migration preserves existing item IDs and serials, creates owner allocations
 
 See [`docs/FSR-STO-traceability.md`](docs/FSR-STO-traceability.md) for requirement mapping, API changes, deployment notes, assumptions, and unresolved decisions.
 
+## Create the first accounts
+
+Nothing personal is stored in the code. Run the seed script with your own emails and ONE shared password:
+
+```bash
+npm run seed          # same as: node seed.js
+```
+
+It asks for an email for each role (Super Admin, Administrator, Engineer, Management; press Enter to skip a role) and then for the password (hidden, typed twice). It shows which database it will write to and asks you to confirm.
+Existing accounts are left alone; add `--reset-passwords` to set the shared password on accounts that already exist, `--yes` to skip the confirmation.
+To avoid the questions, set `SEED_EMAIL_SUPERADMIN`, `SEED_EMAIL_ADMINISTRATOR`, `SEED_EMAIL_ENGINEER`, `SEED_EMAIL_MANAGEMENT` and `SEED_PASSWORD` in your local `.env` (never commit `.env`).
+
+
 ## Running the Server
 
 Start the backend in development mode:
@@ -92,9 +105,17 @@ config/         Database connection setup
 middleware/     Auth middleware and access control
 models/         Mongoose schemas
 routes/         API route handlers
+services/       Business logic (supply, store, imports, stock, ...)
 utils/          Shared helpers
-jobs/           Background jobs (schedule and report archivers)
-seed.js         Seed data for development
+jobs/           Background jobs (schedule/report archivers, supply expiry and file sweep)
+scripts/        Maintenance, seeding, migration and benchmark scripts
+  benchmarks/   Timed performance checks (npm run benchmark:*)
+  migration/    Read-only inspector for a restored production copy (+ output/)
+tests/          Automated tests (npm run test:*)
+docs/           Requirement traceability, GUIDE.md (local run), archive/ (old notes)
+seed.js         Creates the starter accounts (your emails, shared password; see above). Tests reference it: keep in the root
+zutrad_seed_report.json  Output of scripts/seed-zutrad-demo.mjs, read by 3 scripts - keep in the root
+run-all-tests.ps1        Windows launcher for the full owner test run (logs go to ../_development/owner-results)
 server.js       Application entry point
 ```
 

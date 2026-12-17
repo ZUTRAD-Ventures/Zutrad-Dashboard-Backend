@@ -22,7 +22,7 @@ import fs from "node:fs";
 import mongoose from "mongoose";
 import connectDB from "../config/db.js";
 import StoreItem from "../models/StoreItem.js";
-import { allocateSerials, reserveSerials } from "../utils/serial.js";
+import { reserveMissing } from "../services/serialAllocator.js"; // NFSR-STO-009: the allocator is the only writer
 import { parseSerial, prefixForMachine } from "../utils/serialFormat.js";
 
 // SUPERSEDED by scripts/migrate-store-fsr.js. FSR-STO-051 says legacy serials must
@@ -41,7 +41,6 @@ const main = async () => {
   const store = mongoose.connection.collection("storeitems");
   const supplies = mongoose.connection.collection("supplies");
   const ledger = mongoose.connection.collection("supplyledgers");
-  const reservations = mongoose.connection.collection("serialreservations");
 
   const items = await store.find({}).sort({ createdAt: 1, _id: 1 }).toArray();
   console.log(`${APPLY ? "APPLY" : "DRY RUN"}: ${items.length} Store records.`);
@@ -61,11 +60,7 @@ const main = async () => {
     if (conforming) {
       kept++;
       if (APPLY) {
-        await reservations.updateOne(
-          { _id: current },
-          { $setOnInsert: { prefix: parsed.prefix, seq: parsed.seq, source: "migration", itemType: item.itemType ?? "part", createdAt: new Date() } },
-          { upsert: true }
-        );
+        await reserveMissing([{ serial: current, source: "migration", itemType: String(item.itemType ?? "part").toLowerCase() }], { session: null });
       }
       continue;
     }

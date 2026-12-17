@@ -7,13 +7,11 @@ import MachineCategory from "../models/MachineCategory.js";
 import StoreItem from "../models/StoreItem.js";
 import StockAllocation from "../models/StockAllocation.js";
 import PartAssignment from "../models/PartAssignment.js";
-import SerialReservation from "../models/SerialReservation.js";
-import Counter from "../models/Counter.js";
+import { ensureCounter, prefixHasReservations, releaseUnusedCounter } from "./serialAllocator.js";
 import Client from "../models/Client.js";
 import AuditLog from "../models/AuditLog.js";
 import { MACHINE_REGISTRY } from "../config/machineTypes.js";
 import { catalogKey, loadCatalog, resolveMachine } from "../utils/machineCatalog.js";
-import { counterNameFor } from "../utils/serialFormat.js";
 import { fail } from "./storeCore.js";
 import { owedUnitsBySerial } from "./owed.js";
 import { isMachineActive } from "../utils/assignmentRules.js";
@@ -73,14 +71,14 @@ export const createCategory = async ({ name, prefix, aliases = [] }, actor) => {
     if (e.code === 11000) throw fail(409, `Serial prefix ${cleanPrefix} (or a name) is already in use.`, "PREFIX_TAKEN");
     throw e;
   }
-  await Counter.updateOne({ _id: counterNameFor(cleanPrefix) }, { $setOnInsert: { seq: 0 } }, { upsert: true });
+  await ensureCounter(cleanPrefix); // NFSR-STO-010: a new category is usable at once, no code change
   await refreshCatalog();
   await audit("machine_category_created", doc, actor);
   return serialize(doc);
 };
 
 const prefixInUse = async (prefix) =>
-  Boolean(await SerialReservation.exists({ prefix })) || Boolean(await StoreItem.exists({ serialNumber: new RegExp(`^${prefix}-`) }));
+  Boolean(await prefixHasReservations(prefix)) || Boolean(await StoreItem.exists({ serialNumber: new RegExp(`^${prefix}-`) }));
 
 // Rename (the old name becomes an alias so nothing breaks), add/remove aliases,
 // and change the prefix only while no serial uses it (FSR-STO-056).
@@ -92,8 +90,8 @@ export const updateCategory = async (id, { name, addAliases = [], removeAliases 
     const next = checkPrefix(prefix);
     if (await prefixInUse(doc.prefix)) throw fail(409, `Prefix ${doc.prefix} is already used by issued serials and can no longer be changed.`, "PREFIX_IMMUTABLE"); // FSR-STO-056
     if (await MachineCategory.exists({ prefix: next, _id: { $ne: doc._id } })) throw fail(409, `Serial prefix ${next} is already in use.`, "PREFIX_TAKEN");
-    await Counter.deleteOne({ _id: counterNameFor(doc.prefix), seq: 0 });
-    await Counter.updateOne({ _id: counterNameFor(next) }, { $setOnInsert: { seq: 0 } }, { upsert: true });
+    await releaseUnusedCounter(doc.prefix);
+    await ensureCounter(next);
     doc.prefix = next;
   }
   const newAliases = (Array.isArray(addAliases) ? addAliases : []).map((a) => String(a).trim()).filter(Boolean);

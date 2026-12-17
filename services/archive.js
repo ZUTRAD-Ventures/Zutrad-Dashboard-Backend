@@ -8,7 +8,7 @@ import StockAllocation from "../models/StockAllocation.js";
 import StockItemHistory from "../models/StockItemHistory.js";
 import StockOperationRequest from "../models/StockOperationRequest.js";
 import PartAssignment from "../models/PartAssignment.js";
-import SerialReservation from "../models/SerialReservation.js";
+import { isReserved } from "./serialAllocator.js";
 import { resolveActiveMachine, resolveMachine } from "../utils/machineCatalog.js";
 import { owedForSerial } from "./owed.js";
 import { createDoc, fail, getItem, withSession } from "./storeCore.js";
@@ -58,7 +58,7 @@ export async function restoreItem({ itemId, userId }, session, undo) {
   if (item.stockCodeKey && await withSession(StoreItem.exists({ stockCodeKey: item.stockCodeKey, _id: { $ne: item._id }, isActive: { $ne: false } }), session)) {
     throw fail(409, "Its stock code is now used by another active item.", "DUPLICATE_STOCK_CODE");
   }
-  const reservation = await withSession(SerialReservation.findById(item.serialNumber).lean(), session);
+  const reservation = await isReserved(item.serialNumber, { session });
   if (!reservation && !item.legacySerialAccepted?.at && /^[A-Z]{2,4}-\d{4,}$/.test(item.serialNumber)) {
     throw fail(409, "Its serial has no permanent reservation; run the serial migration first.", "SERIAL_NOT_RESERVED");
   }
